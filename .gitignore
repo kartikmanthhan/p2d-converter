@@ -1,0 +1,8 @@
+# sample/customer PDFs and generated documents stay local
+*.pdf
+*.docx
+~$*
+
+.DS_Store
+__pycache__/
+*.pyc

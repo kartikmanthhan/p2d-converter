@@ -1,0 +1,487 @@
+"""Content stream interpreter (PDF32000 §8 graphics, §9.3-9.4 text, §14.6 marked content).
+
+Produces, per page, positioned text spans (tagged with their MCID / artifact type),
+image placements and painted rectangles/lines, all in top-left-origin points.
+
+ponytail: /Rotate is ignored (Word/most office exports are unrotated); shading,
+patterns and clipping are not modelled -- only what's needed for DOCX output.
+"""
+from pdf_parser import Lexer, Op, Stream, Name
+from fonts import Font
+
+IDENT = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+
+def mul(m, n):
+    a, b, c, d, e, f = m
+    A, B, C, D, E, F = n
+    return (a * A + b * C, a * B + b * D, c * A + d * C, c * B + d * D,
+            e * A + f * C + E, e * B + f * D + F)
+
+
+def apply(m, x, y):
+    return x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]
+
+
+class Span:
+    __slots__ = ("text", "x0", "x1", "y", "size", "font", "color", "mcid", "art", "page", "underline", "space_w", "seq")
+
+    def __init__(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+        self.underline = False
+
+    @property
+    def ix0(self):  # ink extent: leading/trailing spaces excluded
+        return self.x0 + (len(self.text) - len(self.text.lstrip())) * self.space_w
+
+    @property
+    def ix1(self):
+        return max(self.ix0, self.x1 - (len(self.text) - len(self.text.rstrip())) * self.space_w)
+
+    @property
+    def top(self):
+        return self.y - self.size * 0.8
+
+    @property
+    def bottom(self):
+        return self.y + self.size * 0.25
+
+    def __repr__(self):
+        return f"Span({self.text!r} @{self.x0:.0f},{self.y:.0f} mcid={self.mcid} art={self.art})"
+
+
+class ImagePlacement:
+    __slots__ = ("x0", "y0", "x1", "y1", "stream", "inline", "mcid", "art", "page", "clip", "seq")
+
+    def __init__(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+
+    ix0 = property(lambda self: self.x0)
+    ix1 = property(lambda self: self.x1)
+
+    def __repr__(self):
+        return f"Image({self.x0:.0f},{self.y0:.0f}-{self.x1:.0f},{self.y1:.0f} mcid={self.mcid})"
+
+
+class PathItem:
+    """A painted vector path in page points: segs = [("m", x, y) | ("l", x, y) | ("c", x1, y1, x2, y2, x, y) | ("h",)]."""
+    __slots__ = ("segs", "x0", "y0", "x1", "y1", "fill", "stroke", "lw", "art", "seq")
+
+    def __init__(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+
+
+class PageContent:
+    def __init__(self, page):
+        self.page = page
+        self.spans = []
+        self.images = []
+        self.rects = []   # (x0, y0, x1, y1, color, filled)
+        self.paths = []   # PathItem, for re-drawing shapes over pictures
+        self.links = []   # (x0, y0, x1, y1, uri) from /Link annotations (§12.5.6.5)
+
+
+def _color(comps):
+    vals = [float(c) for c in comps if isinstance(c, (int, float))]
+    if len(vals) == 1:
+        g = int(max(0, min(1, vals[0])) * 255)
+        return "%02X%02X%02X" % (g, g, g)
+    if len(vals) == 3:
+        return "%02X%02X%02X" % tuple(int(max(0, min(1, v)) * 255) for v in vals)
+    if len(vals) == 4:
+        c, m, y, k = vals
+        return "%02X%02X%02X" % tuple(int(255 * (1 - min(1, v + k))) for v in (c, m, y))
+    return None
+
+
+class _GS:
+    __slots__ = ("ctm", "fill", "fill_n", "stroke", "stroke_n", "lw", "font", "size", "tc", "tw", "tz", "tl", "ts", "tr", "clip")
+
+    def __init__(self):
+        self.ctm = IDENT
+        self.clip = None   # clipping bbox in page points (x0, y0, x1, y1)
+        self.fill, self.fill_n = "000000", 1
+        self.stroke, self.stroke_n, self.lw = "000000", 1, 1.0
+        self.font, self.size = None, 0.0
+        self.tc = self.tw = 0.0
+        self.tz, self.tl, self.ts, self.tr = 1.0, 0.0, 0.0, 0
+
+    def copy(self):
+        g = _GS.__new__(_GS)
+        for k in _GS.__slots__:
+            setattr(g, k, getattr(self, k))
+        return g
+
+
+class Interpreter:
+    def __init__(self, doc):
+        self.doc = doc
+        self._fonts = {}
+
+    def font(self, ref_or_dict):
+        key = ref_or_dict.num if hasattr(ref_or_dict, "num") else id(ref_or_dict)
+        f = self._fonts.get(key)
+        if f is None:
+            d = self.doc.resolve(ref_or_dict)
+            f = Font(self.doc, d if isinstance(d, dict) else {})
+            self._fonts[key] = f
+        return f
+
+    def run_page(self, page, page_index):
+        out = PageContent(page)
+        self.page_index = page_index
+        self.seq = 0
+        self.box = page.box
+        self._run(page.contents(), page.resources, IDENT, out, [], depth=0)
+        for a in self.doc.r(page.dict, "Annots", []) or []:
+            a = self.doc.resolve(a)
+            if not isinstance(a, dict) or self.doc.r(a, "Subtype") != "Link":
+                continue
+            act = self.doc.r(a, "A", {}) or {}
+            uri = self.doc.r(act, "URI")
+            rect = self.doc.r(a, "Rect")
+            if isinstance(uri, bytes) and isinstance(rect, list) and len(rect) == 4:
+                x0, y0, x1, y1 = (float(self.doc.resolve(v) or 0) for v in rect)
+                (ax, ay), (bx, by) = self._page_pt(x0, y0), self._page_pt(x1, y1)
+                out.links.append((min(ax, bx), min(ay, by), max(ax, bx), max(ay, by),
+                                  uri.decode("utf-8", "replace").strip()))
+        return out
+
+    def _cs_ncomp(self, res, name):
+        if name in ("DeviceGray", "CalGray", "G"):
+            return 1
+        if name in ("DeviceRGB", "CalRGB", "RGB", "Lab"):
+            return 3
+        if name in ("DeviceCMYK", "CMYK"):
+            return 4
+        cs = self.doc.r(self.doc.r(res, "ColorSpace", {}), name)
+        if isinstance(cs, list) and cs:
+            kind = self.doc.resolve(cs[0])
+            if kind == "ICCBased" and len(cs) > 1:
+                return self.doc.r(self.doc.resolve(cs[1]), "N", 3)
+            if kind in ("CalRGB", "Lab"):
+                return 3
+            if kind == "CalGray":
+                return 1
+        return 0  # Separation / Pattern / Indexed: colour not tracked
+
+    def _next(self):
+        self.seq += 1
+        return self.seq
+
+    def _page_pt(self, x, y):
+        return x - self.box[0], self.box[3] - y
+
+    def _run(self, data, res, base_ctm, out, mc_stack, depth, base_clip=None):
+        doc = self.doc
+        lx = Lexer(data)
+        gs = _GS()
+        gs.ctm = base_ctm
+        gs.clip = base_clip
+        gstack = []
+        tm = tlm = IDENT
+        ops = []
+        path = []        # list of subpaths, each a list of (x, y) in user space
+        segs = []        # the same path with curve detail, user space
+        clip_pending = False
+        fonts_res = doc.r(res, "Font", {}) or {}
+
+        def cur_mc():
+            mcid, art = None, None
+            for tag, props in reversed(mc_stack):
+                if tag == "Artifact" and art is None:
+                    art = (props.get("Subtype") or props.get("Type") or "Artifact") if isinstance(props, dict) else "Artifact"
+                    break
+                if mcid is None and isinstance(props, dict) and isinstance(props.get("MCID"), int):
+                    mcid = props["MCID"]
+                    break
+            return mcid, art
+
+        def show(items):
+            """items: list of bytes / numbers (TJ array semantics)."""
+            nonlocal tm
+            f = gs.font
+            if f is None:
+                return
+            fs, th = gs.size, gs.tz
+            trm0 = mul((fs * th, 0, 0, fs, 0, gs.ts), mul(tm, gs.ctm))
+            x_start, y_start = apply(trm0, 0, 0)
+            text = []
+            adv = 0.0  # text-space units along the baseline
+            space_w = (f.widths.get(32, f.dw) if not f.cid else f.dw) * f.matrix_scale * fs
+            for it in items:
+                if isinstance(it, (int, float)):
+                    d = -it / 1000.0 * fs
+                    if -it > 180 and text and not text[-1].endswith(" "):
+                        text.append(" ")
+                    adv += d * th
+                    continue
+                if not isinstance(it, bytes):
+                    continue
+                for u, w0, is_sp in f.decode(it):
+                    adv += (w0 * fs + gs.tc + (gs.tw if is_sp else 0)) * th
+                    if u:
+                        text.append(u)
+            tm = mul((1, 0, 0, 1, adv, 0), tm)
+            s = "".join(text)
+            if not s or gs.tr == 7:
+                return
+            trm1 = mul((fs * th, 0, 0, fs, 0, gs.ts), mul(tm, gs.ctm))
+            x_end, _ = apply(trm1, 0, 0)
+            vscale = (trm0[2] ** 2 + trm0[3] ** 2) ** 0.5
+            px0, py = self._page_pt(min(x_start, x_end), y_start)
+            px1, _ = self._page_pt(max(x_start, x_end), y_start)
+            mcid, art = cur_mc()
+            out.spans.append(Span(text=s, x0=px0, x1=px1, y=py, size=round(vscale, 2), font=f,
+                                  color=gs.fill, mcid=mcid, art=art, page=self.page_index,
+                                  space_w=space_w * (vscale / fs if fs else 1), seq=self._next()))
+
+        def apply_clip():
+            nonlocal clip_pending
+            if clip_pending and path:
+                pts = [self._page_pt(*apply(gs.ctm, x, y)) for sp in path for x, y in sp]
+                if pts:
+                    box = (min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts))
+                    if gs.clip:
+                        box = (max(box[0], gs.clip[0]), max(box[1], gs.clip[1]),
+                               min(box[2], gs.clip[2]), min(box[3], gs.clip[3]))
+                    gs.clip = box
+            clip_pending = False
+
+        def paint(filled, stroked=False):
+            for sp in path:
+                if not sp:
+                    continue
+                pts = [self._page_pt(*apply(gs.ctm, x, y)) for x, y in sp]
+                xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+                out.rects.append((min(xs), min(ys), max(xs), max(ys), gs.fill, filled))
+            if not segs:
+                return
+            tsegs, xs, ys = [], [], []
+            for sg in segs:
+                if sg[0] == "h":
+                    tsegs.append(sg)
+                    continue
+                pts = [self._page_pt(*apply(gs.ctm, sg[i], sg[i + 1])) for i in range(1, len(sg), 2)]
+                tsegs.append((sg[0],) + tuple(v for p in pts for v in p))
+                xs += [p[0] for p in pts]
+                ys += [p[1] for p in pts]
+            if xs:
+                scale = abs(gs.ctm[0] * gs.ctm[3] - gs.ctm[1] * gs.ctm[2]) ** 0.5
+                _, art = self._cur_mc(mc_stack)
+                out.paths.append(PathItem(segs=tsegs, x0=min(xs), y0=min(ys), x1=max(xs), y1=max(ys),
+                                          fill=gs.fill if filled else None, stroke=gs.stroke if stroked else None,
+                                          lw=max(gs.lw * scale, 0.25), art=art, seq=self._next()))
+
+        while True:
+            tok = lx.token()
+            if tok is None:
+                break
+            if isinstance(tok, Op) and tok not in ("[", "<<", "true", "false", "null"):
+                op = tok
+            else:
+                ops.append(lx.obj(tok))
+                continue
+
+            try:
+                if op == "BT":
+                    tm = tlm = IDENT
+                elif op == "ET":
+                    pass
+                elif op == "Tj" or op == "TJ":
+                    a = ops[-1] if ops else b""
+                    show(a if isinstance(a, list) else [a])
+                elif op == "'":
+                    tlm = mul((1, 0, 0, 1, 0, -gs.tl), tlm)
+                    tm = tlm
+                    show([ops[-1]])
+                elif op == '"':
+                    gs.tw, gs.tc = ops[-3], ops[-2]
+                    tlm = mul((1, 0, 0, 1, 0, -gs.tl), tlm)
+                    tm = tlm
+                    show([ops[-1]])
+                elif op == "Td":
+                    tlm = mul((1, 0, 0, 1, ops[-2], ops[-1]), tlm)
+                    tm = tlm
+                elif op == "TD":
+                    gs.tl = -ops[-1]
+                    tlm = mul((1, 0, 0, 1, ops[-2], ops[-1]), tlm)
+                    tm = tlm
+                elif op == "Tm":
+                    tlm = tm = tuple(float(v) for v in ops[-6:])
+                elif op == "T*":
+                    tlm = mul((1, 0, 0, 1, 0, -gs.tl), tlm)
+                    tm = tlm
+                elif op == "Tf":
+                    gs.size = float(ops[-1])
+                    fr = fonts_res.get(ops[-2]) if isinstance(fonts_res, dict) else None
+                    gs.font = self.font(fr) if fr is not None else gs.font
+                elif op == "Tc":
+                    gs.tc = float(ops[-1])
+                elif op == "Tw":
+                    gs.tw = float(ops[-1])
+                elif op == "Tz":
+                    gs.tz = float(ops[-1]) / 100.0
+                elif op == "TL":
+                    gs.tl = float(ops[-1])
+                elif op == "Ts":
+                    gs.ts = float(ops[-1])
+                elif op == "Tr":
+                    gs.tr = int(ops[-1])
+                elif op == "q":
+                    gstack.append(gs.copy())
+                elif op == "Q":
+                    if gstack:
+                        gs = gstack.pop()
+                elif op == "cm":
+                    gs.ctm = mul(tuple(float(v) for v in ops[-6:]), gs.ctm)
+                elif op == "g":
+                    gs.fill, gs.fill_n = _color(ops[-1:]), 1
+                elif op == "rg":
+                    gs.fill, gs.fill_n = _color(ops[-3:]), 3
+                elif op == "k":
+                    gs.fill, gs.fill_n = _color(ops[-4:]), 4
+                elif op == "cs":
+                    gs.fill_n = self._cs_ncomp(res, ops[-1])
+                    gs.fill = "000000"
+                elif op in ("sc", "scn"):
+                    nums = [v for v in ops if isinstance(v, (int, float))]
+                    if gs.fill_n and len(nums) >= gs.fill_n:
+                        gs.fill = _color(nums[-gs.fill_n:]) or gs.fill
+                elif op == "re":
+                    x, y, w, h = (float(v) for v in ops[-4:])
+                    path.append([(x, y), (x + w, y), (x + w, y + h), (x, y + h)])
+                    segs += [("m", x, y), ("l", x + w, y), ("l", x + w, y + h), ("l", x, y + h), ("h",)]
+                elif op == "m":
+                    path.append([(ops[-2], ops[-1])])
+                    segs.append(("m", float(ops[-2]), float(ops[-1])))
+                elif op in ("l", "c", "v", "y"):
+                    if not path:
+                        path.append([])
+                    cur = path[-1][-1] if path[-1] else (ops[-2], ops[-1])
+                    path[-1].append((ops[-2], ops[-1]))
+                    n = [float(v) for v in ops[-{"l": 2, "c": 6, "v": 4, "y": 4}[op]:]]
+                    if op == "l":
+                        segs.append(("l",) + tuple(n))
+                    elif op == "c":
+                        segs.append(("c",) + tuple(n))
+                    elif op == "v":
+                        segs.append(("c", float(cur[0]), float(cur[1])) + tuple(n))
+                    else:
+                        segs.append(("c", n[0], n[1], n[2], n[3], n[2], n[3]))
+                elif op == "h":
+                    segs.append(("h",))
+                elif op in ("f", "F", "f*", "B", "B*", "b", "b*"):
+                    if op[0] == "b":
+                        segs.append(("h",))
+                    paint(True, op[0] in "Bb")
+                    apply_clip()
+                    path, segs = [], []
+                elif op in ("S", "s"):
+                    if op == "s":
+                        segs.append(("h",))
+                    paint(False, True)
+                    apply_clip()
+                    path, segs = [], []
+                elif op == "n":
+                    apply_clip()
+                    path, segs = [], []
+                elif op == "w":
+                    gs.lw = float(ops[-1])
+                elif op == "G":
+                    gs.stroke, gs.stroke_n = _color(ops[-1:]), 1
+                elif op == "RG":
+                    gs.stroke, gs.stroke_n = _color(ops[-3:]), 3
+                elif op == "K":
+                    gs.stroke, gs.stroke_n = _color(ops[-4:]), 4
+                elif op == "CS":
+                    gs.stroke_n = self._cs_ncomp(res, ops[-1])
+                    gs.stroke = "000000"
+                elif op in ("SC", "SCN"):
+                    nums = [v for v in ops if isinstance(v, (int, float))]
+                    if gs.stroke_n and len(nums) >= gs.stroke_n:
+                        gs.stroke = _color(nums[-gs.stroke_n:]) or gs.stroke
+                elif op in ("W", "W*"):
+                    clip_pending = True
+                elif op == "Do":
+                    self._do(ops[-1], res, gs, out, mc_stack, depth)
+                elif op == "BI":
+                    self._inline_image(lx, gs, out, mc_stack)
+                elif op == "BMC":
+                    mc_stack.append((ops[-1], None))
+                elif op == "BDC":
+                    props = ops[-1]
+                    if isinstance(props, Name):
+                        props = doc.r(doc.r(res, "Properties", {}), props, {})
+                    mc_stack.append((ops[-2], props if isinstance(props, dict) else None))
+                elif op == "EMC":
+                    if mc_stack:
+                        mc_stack.pop()
+            except (IndexError, TypeError, ValueError, ZeroDivisionError):
+                pass  # malformed operator operands: skip the operator, keep going
+            ops = []
+
+    def _cur_mc(self, mc_stack):
+        for tag, props in reversed(mc_stack):
+            if tag == "Artifact":
+                return None, (props.get("Subtype") or props.get("Type") or "Artifact") if isinstance(props, dict) else "Artifact"
+            if isinstance(props, dict) and isinstance(props.get("MCID"), int):
+                return props["MCID"], None
+        return None, None
+
+    def _place(self, gs):
+        pts = [self._page_pt(*apply(gs.ctm, x, y)) for x, y in ((0, 0), (1, 0), (0, 1), (1, 1))]
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        return min(xs), min(ys), max(xs), max(ys)
+
+    def _do(self, name, res, gs, out, mc_stack, depth):
+        xo = self.doc.r(self.doc.r(res, "XObject", {}), name)
+        if not isinstance(xo, Stream):
+            return
+        st = xo.get("Subtype")
+        if st == "Image":
+            if xo.get("ImageMask"):
+                return
+            x0, y0, x1, y1 = self._place(gs)
+            if x1 - x0 < 2 or y1 - y0 < 2:
+                return
+            mcid, art = self._cur_mc(mc_stack)
+            out.images.append(ImagePlacement(x0=x0, y0=y0, x1=x1, y1=y1, stream=xo, inline=False,
+                                             mcid=mcid, art=art, page=self.page_index, clip=gs.clip,
+                                             seq=self._next()))
+        elif st == "Form" and depth < 8:
+            m = self.doc.r(xo, "Matrix", list(IDENT)) or list(IDENT)
+            sub_res = self.doc.r(xo, "Resources") or res
+            self._run(self.doc.stream_data(xo), sub_res, mul(tuple(float(v) for v in m), gs.ctm),
+                      out, list(mc_stack), depth + 1, gs.clip)
+
+    def _inline_image(self, lx, gs, out, mc_stack):
+        items = []
+        while True:
+            t = lx.token()
+            if t is None or (isinstance(t, Op) and t == "ID"):
+                break
+            items.append(lx.obj(t))
+        d = {items[i]: items[i + 1] for i in range(0, len(items) - 1, 2)}
+        start = lx.pos + 1
+        data = lx.data
+        e = start
+        while True:
+            e = data.find(b"EI", e)
+            if e < 0:
+                e = len(data)
+                break
+            if data[e - 1:e] in (b" ", b"\n", b"\r", b"\t") and (e + 2 >= len(data) or data[e + 2] in b" \n\r\t"):
+                break
+            e += 2
+        lx.pos = e + 2
+        if d.get("IM") or d.get("ImageMask"):
+            return
+        x0, y0, x1, y1 = self._place(gs)
+        mcid, art = self._cur_mc(mc_stack)
+        out.images.append(ImagePlacement(x0=x0, y0=y0, x1=x1, y1=y1, stream=Stream(d, data[start:e].rstrip()),
+                                         inline=True, mcid=mcid, art=art, page=self.page_index, clip=gs.clip,
+                                         seq=self._next()))

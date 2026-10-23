@@ -1,0 +1,479 @@
+"""Block model -> .docx (WordprocessingML, ECMA-376). A .docx is a zip of XML parts,
+written here by hand with zipfile. No python-docx.
+"""
+import re
+import time
+import zipfile
+from xml.sax.saxutils import escape, quoteattr
+
+from structure import Para, Table
+
+W_NS = ('xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+        'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" '
+        'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"')
+XML_HEAD = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+CT = "application/vnd.openxmlformats-officedocument.wordprocessingml."
+_BAD_XML = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")
+
+
+_EMPTY_PPR = '<w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr>'
+_SEP = "<w:p><w:pPr>%s</w:pPr></w:p>" % _EMPTY_PPR
+
+
+def _t(text):
+    return escape(_BAD_XML.sub("", text))
+
+
+def tw(pt):
+    return int(round(pt * 20))
+
+
+class _Part:
+    """One XML part (document/header/footer) with its own relationships."""
+
+    def __init__(self, writer):
+        self.w = writer
+        self.rels = []
+        self.floating = False
+
+    def rel(self, rtype, target, external=False):
+        rid = "rId%d" % (len(self.rels) + 1)
+        self.rels.append((rid, rtype, target, external))
+        return rid
+
+    def rels_xml(self):
+        body = "".join('<Relationship Id="%s" Type="%s%s" Target=%s%s/>'
+                       % (i, REL, t, quoteattr(tg), ' TargetMode="External"' if ext else "")
+                       for i, t, tg, ext in self.rels)
+        return XML_HEAD + ('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                           + body + "</Relationships>")
+
+    # -- runs
+    def rpr(self, f):
+        if f is None:
+            return ""
+        x = []
+        if f.font:
+            self.w.fonts.add(f.font)
+            fa = quoteattr(f.font)
+            x.append('<w:rFonts w:ascii=%s w:hAnsi=%s w:cs=%s w:eastAsia=%s/>' % (fa, fa, fa, fa))
+        if f.bold:
+            x.append("<w:b/><w:bCs/>")
+        if f.italic:
+            x.append("<w:i/><w:iCs/>")
+        if f.color:
+            x.append('<w:color w:val="%s"/>' % f.color)
+        if f.size:
+            hp = max(2, int(round(f.size * 2)))
+            x.append('<w:sz w:val="%d"/><w:szCs w:val="%d"/>' % (hp, hp))
+        if f.underline:
+            x.append('<w:u w:val="single"/>')
+        if f.vert:
+            x.append('<w:vertAlign w:val="%s"/>' % f.vert)
+        return "<w:rPr>%s</w:rPr>" % "".join(x)
+
+    def run(self, r, last_fmt):
+        if r.kind == "tab":
+            return "<w:r>%s<w:tab/></w:r>" % self.rpr(last_fmt)
+        if r.kind == "field":
+            return ('<w:fldSimple w:instr=" %s "><w:r>%s<w:t>%s</w:t></w:r></w:fldSimple>'
+                    % (r.extra, self.rpr(r.fmt), _t(r.text.strip() or "1")))
+        if r.kind == "img":
+            return self.image(*r.extra, floating=self.floating)
+        parts = r.text.split("\t")
+        inner = "<w:tab/>".join('<w:t xml:space="preserve">%s</w:t>' % _t(p) for p in parts if True)
+        return "<w:r>%s%s</w:r>" % (self.rpr(r.fmt), inner)
+
+    def image(self, ext, data, w_pt, h_pt, pos=None, crop=None, floating=False):
+        name = self.w.media.get(data)
+        if name is None:
+            name = self.w.media[data] = "image%d.%s" % (len(self.w.media) + 1, ext)
+        rid = self.rel("image", "media/" + name)
+        self.w.ids += 1
+        n = self.w.ids
+        cx, cy = int(w_pt * 12700), int(h_pt * 12700)
+        src_rect = ""
+        if crop:  # srcRect is in 1/1000ths of a percent of the source image
+            src_rect = '<a:srcRect l="%d" t="%d" r="%d" b="%d"/>' % tuple(int(v * 100000) for v in crop)
+        if floating and pos:
+            head = ('<wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" '
+                    'relativeHeight="%d" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">'
+                    '<wp:simplePos x="0" y="0"/>'
+                    '<wp:positionH relativeFrom="page"><wp:posOffset>%d</wp:posOffset></wp:positionH>'
+                    '<wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>'
+                    '<wp:extent cx="%d" cy="%d"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>'
+                    % (251658240 + n, int(pos[0] * 12700), cx, cy))
+            tail = "</wp:anchor>"
+        else:
+            head = '<wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="%d" cy="%d"/>' % (cx, cy)
+            tail = "</wp:inline>"
+        body = ('<wp:docPr id="%d" name="Picture %d"/>'
+                '<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr>'
+                '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+                '<pic:pic><pic:nvPicPr><pic:cNvPr id="%d" name="%s"/><pic:cNvPicPr/></pic:nvPicPr>'
+                '<pic:blipFill><a:blip r:embed="%s"/>%s<a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
+                '<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="%d" cy="%d"/></a:xfrm>'
+                '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>'
+                '</a:graphicData></a:graphic>' % (n, n, n, name, rid, src_rect, cx, cy))
+        return '<w:r><w:drawing>' + head + body + tail + '</w:drawing></w:r>'
+
+    # -- blocks
+    def _anchor(self, x, yoff, w, h, z, uri, inner):
+        self.w.ids += 1
+        n = self.w.ids
+        cx, cy = max(int(w * 12700), 1), max(int(h * 12700), 1)
+        return ('<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" '
+                'relativeHeight="%d" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">'
+                '<wp:simplePos x="0" y="0"/>'
+                '<wp:positionH relativeFrom="page"><wp:posOffset>%d</wp:posOffset></wp:positionH>'
+                '<wp:positionV relativeFrom="paragraph"><wp:posOffset>%d</wp:posOffset></wp:positionV>'
+                '<wp:extent cx="%d" cy="%d"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>'
+                '<wp:docPr id="%d" name="Shape %d"/><wp:cNvGraphicFramePr/>'
+                '<a:graphic><a:graphicData uri="%s">%s</a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>'
+                % (251658240 + z, int(x * 12700), int(yoff * 12700), cx, cy, n, n, uri, inner(cx, cy)))
+
+    def group(self, p):
+        """Picture with vector callouts/text boxes: a spacer paragraph of the picture's
+        height, everything anchored to it at its original offset."""
+        box, items = p.group
+        wps = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+        runs = []
+        for order, (kind, x, y, w, h, z, data) in enumerate(sorted(items, key=lambda it: it[5])):
+            yoff = y - box[1]
+            if kind == "img":
+                ext, blob, crop = data
+                xml = self.image(ext, blob, w, h, (x, y), crop, floating=True)
+                xml = xml.replace('<wp:posOffset>0</wp:posOffset></wp:positionV>',
+                                  '<wp:posOffset>%d</wp:posOffset></wp:positionV>' % int(yoff * 12700), 1)
+                runs.append(xml.replace('relativeHeight="%d"' % (251658240 + self.w.ids),
+                                        'relativeHeight="%d"' % (251658240 + order), 1))
+            elif kind == "path":
+                runs.append(self._anchor(x, yoff, w, h, order + 1, wps, lambda cx, cy, d=data, x=x, y=y: _shape_xml(d, x, y, cx, cy)))
+            else:
+                para = ('<w:p><w:pPr><w:spacing w:before="0" w:after="0"/></w:pPr>%s</w:p>'
+                        % "".join(self.run(r, r.fmt) for r in data))
+                runs.append(self._anchor(x, yoff, w, h, order + 1, wps, lambda cx, cy, para=para: (
+                    '<wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="%d" cy="%d"/>'
+                    '</a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln>'
+                    '</wps:spPr><wps:txbx><w:txbxContent>%s</w:txbxContent></wps:txbx>'
+                    '<wps:bodyPr rot="0" wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" anchor="t"><a:noAutofit/>'
+                    '</wps:bodyPr></wps:wsp>' % (cx, cy, para))))
+        height = max(box[3] - box[1], 1.0)
+        return ('<w:p><w:pPr>%s<w:spacing w:before="%d" w:after="0" w:line="%d" w:lineRule="exact"/></w:pPr>%s</w:p>'
+                % ("<w:pageBreakBefore/>" if p.page_break else "", tw(p.before), tw(height), "".join(runs)))
+
+    def para(self, p):
+        if p.group:
+            return self.group(p)
+        if p.rule:
+            color, thick = p.rule
+            return ('<w:p><w:pPr>%s<w:pBdr><w:bottom w:val="single" w:sz="%d" w:space="0" w:color="%s"/></w:pBdr>'
+                    '<w:spacing w:before="%d" w:after="0" w:line="20" w:lineRule="exact"/>'
+                    '<w:ind w:left="%d" w:right="%d"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>'
+                    % ("<w:pageBreakBefore/>" if p.page_break else "", min(96, max(2, int(round(thick * 8)))),
+                       color, tw(p.before), tw(p.left), tw(p.right)))
+        if p.float:  # anchor-only paragraph: takes (almost) no space in the flow
+            self.floating = True
+            try:
+                runs = "".join(self.run(r, None) for r in p.runs)
+            finally:
+                self.floating = False
+            return '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr>%s</w:p>' % runs
+        ppr = []
+        if p.style != "Normal":
+            ppr.append('<w:pStyle w:val="%s"/>' % p.style)
+        if p.page_break:
+            ppr.append("<w:pageBreakBefore/>")
+        if p.num:
+            ppr.append('<w:numPr><w:ilvl w:val="%d"/><w:numId w:val="%d"/></w:numPr>' % (p.num[1], p.num[0]))
+        if p.fw:  # never indent past the paragraph's own column/page width
+            room = max(p.fw - 18, 0.0)
+            p.left = min(max(p.left, 0.0), room * 0.7)
+            p.first = min(max(p.first, -p.left), room - p.left)
+            p.tabs = [t for t in p.tabs if 0 < t < room]
+        if p.tabs or p.rtab:
+            ppr.append("<w:tabs>%s%s</w:tabs>" % (
+                "".join('<w:tab w:val="left" w:pos="%d"/>' % tw(t) for t in p.tabs if not p.rtab or t < p.rtab - 6),
+                '<w:tab w:val="right" w:leader="dot" w:pos="%d"/>' % tw(p.rtab) if p.rtab else ""))
+        sp = '<w:spacing w:before="%d" w:after="0"' % tw(p.before)
+        if p.line:
+            sp += ' w:line="%d" w:lineRule="atLeast"' % tw(p.line)
+        ppr.append(sp + "/>")
+        if p.left or p.first or p.num:
+            ind = '<w:ind w:left="%d"' % tw(p.left)
+            if p.first < 0:
+                ind += ' w:hanging="%d"' % tw(-p.first)
+            else:
+                ind += ' w:firstLine="%d"' % tw(p.first)
+            ppr.append(ind + "/>")
+        if p.align:
+            ppr.append('<w:jc w:val="%s"/>' % p.align)
+        first_fmt = next((r.fmt for r in p.runs if r.kind == "t" and r.fmt), None)
+        if first_fmt:  # paragraph mark formatting -> list bullet & empty line height match the text
+            ppr.append(self.rpr(first_fmt._replace(underline=False, vert=None)))
+        runs = []
+        last = first_fmt
+        link, link_runs = None, []
+
+        def close_link():
+            if link_runs:
+                rid = self.rel("hyperlink", link, external=True)
+                runs.append('<w:hyperlink r:id="%s" w:history="1">%s</w:hyperlink>' % (rid, "".join(link_runs)))
+                link_runs.clear()
+
+        for r in p.runs:
+            target = r.fmt.link if r.kind == "t" and r.fmt else (link if r.kind == "tab" else None)
+            if target != link:
+                close_link()
+                link = target
+            (link_runs if link else runs).append(self.run(r, last))
+            if r.kind == "t" and r.fmt:
+                last = r.fmt
+        close_link()
+        return "<w:p><w:pPr>%s</w:pPr>%s</w:p>" % ("".join(ppr), "".join(runs))
+
+    def table(self, t):
+        borders = ""
+        if t.borders:
+            borders = "<w:tblBorders>%s</w:tblBorders>" % "".join(
+                '<w:%s w:val="single" w:sz="%d" w:space="0" w:color="%s"/>'
+                % (s, min(96, max(2, int(round(t.border_w * 8)))), t.border_color)
+                for s in ("top", "left", "bottom", "right", "insideH", "insideV") if s in t.borders)
+        x = ['<w:tbl><w:tblPr><w:tblW w:w="%d" w:type="dxa"/><w:tblInd w:w="%d" w:type="dxa"/>%s'
+             '<w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="%d" w:type="dxa"/>'
+             '<w:right w:w="%d" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>%s</w:tblGrid>'
+             % (sum(tw(w) for w in t.widths), tw(t.indent), borders, tw(t.pad), tw(t.pad),
+                "".join('<w:gridCol w:w="%d"/>' % tw(w) for w in t.widths))]
+        for ri, row in enumerate(t.rows):
+            x.append("<w:tr>")
+            if ri < t.header_rows:
+                x.append("<w:trPr><w:tblHeader/></w:trPr>")
+            col = 0
+            for cell in row:
+                w = sum(t.widths[col:col + cell.span])
+                tcpr = '<w:tcW w:w="%d" w:type="dxa"/>' % tw(w)
+                if cell.span > 1:
+                    tcpr += '<w:gridSpan w:val="%d"/>' % cell.span
+                if cell.vmerge == "restart":
+                    tcpr += '<w:vMerge w:val="restart"/>'
+                elif cell.vmerge == "continue":
+                    tcpr += "<w:vMerge/>"
+                if cell.shade:
+                    tcpr += '<w:shd w:val="clear" w:color="auto" w:fill="%s"/>' % cell.shade
+                body = self.blocks(cell.blocks)
+                if not cell.blocks or isinstance(cell.blocks[-1], Table):
+                    body += "<w:p/>"
+                x.append("<w:tc><w:tcPr>%s</w:tcPr>%s</w:tc>" % (tcpr, body))
+                col += cell.span
+            x.append("</w:tr>")
+        x.append("</w:tbl>")
+        pre = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>' if t.page_break else ""
+        return pre + "".join(x)
+
+    def blocks(self, blocks):
+        out, prev = [], None
+        for b in blocks:
+            if isinstance(b, Table) and isinstance(prev, Table):
+                out.append(_SEP)  # adjacent tables would merge into one in Word
+            out.append(self.para(b) if isinstance(b, Para) else self.table(b))
+            prev = b
+        return "".join(out)
+
+
+# Print Layout at 100%, current (non-compatibility) layout engine. Without a settings part
+# Word opens the file in Compatibility Mode, which also changes how pages are laid out.
+SETTINGS_XML = XML_HEAD + (
+    '<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+    '<w:view w:val="print"/><w:zoom w:percent="100"/><w:defaultTabStop w:val="720"/>'
+    '<w:characterSpacingControl w:val="doNotCompress"/>'
+    '<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>'
+    '</w:compat></w:settings>')
+
+
+def _styles(doc):
+    n = doc.normal
+    fa = quoteattr(n.font)
+    hp = int(round(n.size * 2))
+    heads = "".join(
+        '<w:style w:type="paragraph" w:styleId="Heading%d"><w:name w:val="heading %d"/>'
+        '<w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="9"/><w:qFormat/>'
+        '<w:pPr><w:outlineLvl w:val="%d"/></w:pPr></w:style>' % (i, i, i - 1)
+        for i in range(1, 7))
+    return XML_HEAD + (
+        '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=%s w:hAnsi=%s w:cs=%s w:eastAsia=%s/>'
+        '<w:sz w:val="%d"/><w:szCs w:val="%d"/><w:lang w:val="en-US"/></w:rPr></w:rPrDefault>'
+        '<w:pPrDefault><w:pPr><w:widowControl/><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault>'
+        '</w:docDefaults>'
+        '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>'
+        '%s'
+        '<w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/>'
+        '<w:basedOn w:val="Normal"/><w:uiPriority w:val="34"/><w:qFormat/></w:style>'
+        '<w:style w:type="table" w:default="1" w:styleId="TableNormal"><w:name w:val="Normal Table"/>'
+        '<w:tblPr><w:tblInd w:w="0" w:type="dxa"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/>'
+        '<w:left w:w="108" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="108" w:type="dxa"/>'
+        '</w:tblCellMar></w:tblPr></w:style>'
+        '</w:styles>' % (fa, fa, fa, fa, hp, hp, heads))
+
+
+def _numbering(doc):
+    abstract, nums = [], []
+    for ch, num_id in sorted(doc.bullets.items(), key=lambda kv: kv[1]):
+        lvls = "".join(
+            '<w:lvl w:ilvl="%d"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val=%s/>'
+            '<w:lvlJc w:val="left"/><w:pPr><w:ind w:left="%d" w:hanging="360"/></w:pPr></w:lvl>'
+            % (i, quoteattr(ch), 720 * (i + 1)) for i in range(9))
+        abstract.append('<w:abstractNum w:abstractNumId="%d"><w:multiLevelType w:val="hybridMultilevel"/>%s'
+                        '</w:abstractNum>' % (num_id, lvls))
+        nums.append('<w:num w:numId="%d"><w:abstractNumId w:val="%d"/></w:num>' % (num_id, num_id))
+    return XML_HEAD + ('<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                       + "".join(abstract) + "".join(nums) + "</w:numbering>")
+
+
+
+
+def _shape_xml(path, ox, oy, cx, cy):
+    """PathItem -> DrawingML custom-geometry shape (coordinates in EMU relative to its box)."""
+    e = lambda v, o: max(0, int((v - o) * 12700))
+    pts = lambda vals: "".join('<a:pt x="%d" y="%d"/>' % (e(vals[i], ox), e(vals[i + 1], oy))
+                               for i in range(0, len(vals), 2))
+    body = []
+    for sg in path.segs:
+        if sg[0] == "m":
+            body.append("<a:moveTo>%s</a:moveTo>" % pts(sg[1:]))
+        elif sg[0] == "l":
+            body.append("<a:lnTo>%s</a:lnTo>" % pts(sg[1:]))
+        elif sg[0] == "c":
+            body.append("<a:cubicBezTo>%s</a:cubicBezTo>" % pts(sg[1:]))
+        else:
+            body.append("<a:close/>")
+    if body and not body[0].startswith("<a:moveTo>"):
+        body.insert(0, "<a:moveTo>%s</a:moveTo>" % pts((ox, oy)))
+    fill = '<a:solidFill><a:srgbClr val="%s"/></a:solidFill>' % path.fill if path.fill else "<a:noFill/>"
+    ln = ('<a:ln w="%d"><a:solidFill><a:srgbClr val="%s"/></a:solidFill></a:ln>' % (int(path.lw * 12700), path.stroke)
+          if path.stroke else "<a:ln><a:noFill/></a:ln>")
+    return ('<wps:wsp><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="%d" cy="%d"/></a:xfrm>'
+            '<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="r" b="b"/>'
+            '<a:pathLst><a:path w="%d" h="%d">%s</a:path></a:pathLst></a:custGeom>%s%s</wps:spPr>'
+            '<wps:bodyPr/></wps:wsp>' % (cx, cy, cx, cy, "".join(body), fill, ln))
+
+
+class DocxWriter:
+    def __init__(self, doc):
+        self.doc = doc
+        self.media = {}   # image bytes -> part name (identical images stored once)
+        self.ids = 0
+        self.fonts = {doc.normal.font}
+
+    def _hf_part(self, kind, blocks, main, parts):
+        """Header/footer part for these blocks; identical parts are written once."""
+        tag = "hdr" if kind == "header" else "ftr"
+        part = _Part(self)
+        xml = XML_HEAD + "<w:%s %s>%s</w:%s>" % (tag, W_NS, part.blocks(blocks or []) or "<w:p/>", tag)
+        key = re.sub(r'(?:wp:docPr|pic:cNvPr) id="\d+"', "", xml)
+        if key not in parts:
+            name = "%s%d.xml" % (kind, sum(1 for n in parts.values() if n[0].startswith(kind)) + 1)
+            parts[key] = (name, xml, part, main.rel(kind, name))
+        return parts[key][3]
+
+    def _sect(self, sec, main, parts):
+        refs = ""
+        for kind, dflt, first in (("header", sec.header, sec.first_header), ("footer", sec.footer, sec.first_footer)):
+            refs += '<w:%sReference w:type="default" r:id="%s"/>' % (kind, self._hf_part(kind, dflt, main, parts))
+            if sec.first_header is not None or sec.first_footer is not None:
+                refs += '<w:%sReference w:type="first" r:id="%s"/>' % (kind, self._hf_part(kind, first, main, parts))
+        mt, mr, mb, ml = sec.margins
+        return ('<w:sectPr>%s<w:type w:val="nextPage"/><w:pgSz w:w="%d" w:h="%d"%s/>'
+                '<w:pgMar w:top="%d" w:right="%d" w:bottom="%d" w:left="%d" w:header="%d" w:footer="%d" w:gutter="0"/>'
+                '%s%s</w:sectPr>'
+                % (refs, tw(sec.w), tw(sec.h), ' w:orient="landscape"' if sec.w > sec.h else "",
+                   tw(mt), tw(mr), tw(mb), tw(ml), tw(sec.header_dist), tw(sec.footer_dist),
+                   '<w:pgNumType w:start="%d"/>' % sec.pg_start if sec.pg_start is not None else "",
+                   "<w:titlePg/>" if sec.first_header is not None or sec.first_footer is not None else ""))
+
+    def save(self, path):
+        doc = self.doc
+        main = _Part(self)
+        main.rel("styles", "styles.xml")
+        main.rel("settings", "settings.xml")
+        main.rel("fontTable", "fontTable.xml")
+        if doc.bullets:
+            main.rel("numbering", "numbering.xml")
+        parts = {}
+        body = []
+        cur = 0
+        prev = None
+        for b in doc.blocks:
+            si = doc.page_section[min(b.page0, len(doc.page_section) - 1)]
+            while si > cur:
+                # section break: an (invisible) paragraph carrying the previous section's properties
+                body.append("<w:p><w:pPr>%s%s</w:pPr></w:p>" % (_EMPTY_PPR, self._sect(doc.sections[cur], main, parts)))
+                cur += 1
+                b.page_break = False
+                prev = None
+            if isinstance(b, Table) and isinstance(prev, Table):
+                body.append(_SEP)
+            body.append(main.para(b) if isinstance(b, Para) else main.table(b))
+            prev = b
+        while cur < len(doc.sections) - 1:
+            body.append("<w:p><w:pPr>%s%s</w:pPr></w:p>" % (_EMPTY_PPR, self._sect(doc.sections[cur], main, parts)))
+            cur += 1
+        body.append(self._sect(doc.sections[cur], main, parts))
+        document = XML_HEAD + "<w:document %s><w:body>%s</w:body></w:document>" % (W_NS, "".join(body))
+
+        exts = {n.rsplit(".", 1)[1] for n in self.media.values()}
+        hf_parts = sorted(parts.values())
+        ctypes = ('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                  '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                  '<Default Extension="xml" ContentType="application/xml"/>'
+                  + "".join('<Default Extension="%s" ContentType="image/%s"/>' % (e, e) for e in sorted(exts))
+                  + '<Override PartName="/word/document.xml" ContentType="%sdocument.main+xml"/>' % CT
+                  + '<Override PartName="/word/styles.xml" ContentType="%sstyles+xml"/>' % CT
+                  + '<Override PartName="/word/settings.xml" ContentType="%ssettings+xml"/>' % CT
+                  + '<Override PartName="/word/fontTable.xml" ContentType="%sfontTable+xml"/>' % CT
+                  + '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>'
+                  + '<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>'
+                  + ('<Override PartName="/word/numbering.xml" ContentType="%snumbering+xml"/>' % CT
+                     if doc.bullets else "")
+                  + "".join('<Override PartName="/word/%s" ContentType="%s%s+xml"/>' % (p[0], CT, p[0][:6])
+                            for p in hf_parts)
+                  + "</Types>")
+        root_rels = XML_HEAD + (
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="%sofficeDocument" Target="word/document.xml"/>'
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>'
+            '<Relationship Id="rId3" Type="%sextended-properties" Target="docProps/app.xml"/></Relationships>' % (REL, REL))
+
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("[Content_Types].xml", XML_HEAD + ctypes)
+            z.writestr("_rels/.rels", root_rels)
+            z.writestr("word/document.xml", document)
+            z.writestr("word/_rels/document.xml.rels", main.rels_xml())
+            z.writestr("word/styles.xml", _styles(doc))
+            z.writestr("word/settings.xml", SETTINGS_XML)
+            z.writestr("word/fontTable.xml", XML_HEAD + '<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                       + "".join("<w:font w:name=%s/>" % quoteattr(f) for f in sorted(self.fonts)) + "</w:fonts>")
+            now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            z.writestr("docProps/core.xml", XML_HEAD + (
+                '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" '
+                'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" '
+                'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+                '<dc:title>%s</dc:title><dc:creator>%s</dc:creator>'
+                '<dcterms:created xsi:type="dcterms:W3CDTF">%s</dcterms:created>'
+                '<dcterms:modified xsi:type="dcterms:W3CDTF">%s</dcterms:modified></cp:coreProperties>'
+                % (_t(doc.title or ""), _t(doc.author or ""), now, now)))
+            z.writestr("docProps/app.xml", XML_HEAD + (
+                '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">'
+                '<Application>pdf_to_docx</Application><Pages>%d</Pages></Properties>' % len(doc.page_section)))
+            if doc.bullets:
+                z.writestr("word/numbering.xml", _numbering(doc))
+            for name, xml, part, _ in hf_parts:
+                z.writestr("word/" + name, xml)
+                if part.rels:
+                    z.writestr("word/_rels/%s.rels" % name, part.rels_xml())
+            for data, name in self.media.items():
+                z.writestr("word/media/" + name, data)
