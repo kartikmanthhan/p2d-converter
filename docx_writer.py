@@ -6,7 +6,7 @@ import time
 import zipfile
 from xml.sax.saxutils import escape, quoteattr
 
-from structure import Para, Table
+from model import Para, Table
 
 W_NS = ('xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
@@ -167,6 +167,9 @@ class _Part:
                 % ("<w:pageBreakBefore/>" if p.page_break else "", tw(p.before), tw(height), "".join(runs)))
 
     def para(self, p):
+        if p.spacer:
+            return ('<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="%d" w:lineRule="exact"/>'
+                    '<w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>' % max(tw(p.spacer), 20))
         if p.group:
             return self.group(p)
         if p.rule:
@@ -203,8 +206,10 @@ class _Part:
         if p.line:
             sp += ' w:line="%d" w:lineRule="atLeast"' % tw(p.line)
         ppr.append(sp + "/>")
-        if p.left or p.first or p.num:
+        if p.left or p.first or p.num or p.right:
             ind = '<w:ind w:left="%d"' % tw(p.left)
+            if p.right:
+                ind += ' w:right="%d"' % tw(p.right)
             if p.first < 0:
                 ind += ' w:hanging="%d"' % tw(-p.first)
             else:
@@ -237,8 +242,9 @@ class _Part:
         return "<w:p><w:pPr>%s</w:pPr>%s</w:p>" % ("".join(ppr), "".join(runs))
 
     def table(self, t):
+        per_cell = any(c.borders is not None for row in t.rows for c in row)
         borders = ""
-        if t.borders:
+        if t.borders and not per_cell:
             borders = "<w:tblBorders>%s</w:tblBorders>" % "".join(
                 '<w:%s w:val="single" w:sz="%d" w:space="0" w:color="%s"/>'
                 % (s, min(96, max(2, int(round(t.border_w * 8)))), t.border_color)
@@ -250,8 +256,13 @@ class _Part:
                 "".join('<w:gridCol w:w="%d"/>' % tw(w) for w in t.widths))]
         for ri, row in enumerate(t.rows):
             x.append("<w:tr>")
+            trpr = ""
+            if ri < len(t.row_h) and t.row_h[ri]:
+                trpr += '<w:trHeight w:val="%d" w:hRule="atLeast"/>' % tw(t.row_h[ri])
             if ri < t.header_rows:
-                x.append("<w:trPr><w:tblHeader/></w:trPr>")
+                trpr += "<w:tblHeader/>"
+            if trpr:
+                x.append("<w:trPr>%s</w:trPr>" % trpr)
             col = 0
             for cell in row:
                 w = sum(t.widths[col:col + cell.span])
@@ -262,8 +273,16 @@ class _Part:
                     tcpr += '<w:vMerge w:val="restart"/>'
                 elif cell.vmerge == "continue":
                     tcpr += "<w:vMerge/>"
+                if cell.borders is not None and per_cell:
+                    tcpr += "<w:tcBorders>%s</w:tcBorders>" % "".join(
+                        ('<w:%s w:val="single" w:sz="%d" w:space="0" w:color="%s"/>'
+                         % (side, min(96, max(2, int(round(cell.borders[side][1] * 8)))), cell.borders[side][0] or "000000"))
+                        if cell.borders.get(side) else '<w:%s w:val="nil"/>' % side
+                        for side in ("top", "left", "bottom", "right"))
                 if cell.shade:
                     tcpr += '<w:shd w:val="clear" w:color="auto" w:fill="%s"/>' % cell.shade
+                if cell.valign:
+                    tcpr += '<w:vAlign w:val="%s"/>' % cell.valign
                 body = self.blocks(cell.blocks)
                 if not cell.blocks or isinstance(cell.blocks[-1], Table):
                     body += "<w:p/>"
@@ -272,6 +291,9 @@ class _Part:
             x.append("</w:tr>")
         x.append("</w:tbl>")
         pre = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>' if t.page_break else ""
+        if t.gap_before and t.before > 1 and not t.page_break:
+            pre += ('<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="%d" w:lineRule="exact"/>'
+                    '<w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>' % max(tw(t.before), 20))
         return pre + "".join(x)
 
     def blocks(self, blocks):

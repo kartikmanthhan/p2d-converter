@@ -85,7 +85,7 @@ def main():
     assert "First item" in doc and "•" not in doc, "bullet label becomes numbering, not text"
     assert doc.count("<w:tbl>") == 1 and doc.count("<w:tc>") == 4, "2x2 table"
     assert all(c in doc for c in (">A1<", ">B1<", ">A2<", ">B2<")), "table cell text"
-    assert "<w:insideV " in doc, "table rules -> borders"
+    assert doc.count("<w:tcBorders>") == 4 and 'w:val="nil"' not in doc, "ruled grid -> every cell edge drawn"
     assert "<w:drawing>" in doc and any(n.startswith("word/media/") for n in parts), "figure image"
     hdr = next(v.decode() for k, v in parts.items() if k.startswith("word/header"))
     ftr = next(v.decode() for k, v in parts.items() if k.startswith("word/footer"))

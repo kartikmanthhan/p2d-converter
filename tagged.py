@@ -1,18 +1,14 @@
-"""Logical structure (PDF32000 §14.7-14.8, Tagged PDF) -> document block model.
-
-Tagged files: the StructTreeRoot says what every piece of content *is*
-(H1, P, Table/TR/TD, L/LI/Lbl/LBody, Figure ...) and MCIDs tie it to the glyphs
-the content interpreter positioned. Untagged files fall back to geometry.
-"""
+"""Tagged PDFs (PDF32000 §14.7-14.8): the StructTreeRoot says what every piece of content
+is (H1, P, Table/TR/TD, L/LI, Figure ...) and MCIDs tie it to the glyphs the content
+interpreter positioned. Used only for tagged PDFs; untagged ones go to untagged.py."""
 import bisect
 import collections
 import re
-import struct
 import unicodedata
-import zlib
 
-from pdf_parser import Stream, Ref, decode_filters
-from content import Interpreter
+from pdf_parser import Ref
+from model import Run, Fmt, Para, Cell, Table, Section, Document, image_data
+
 
 STANDARD = {
     "Document", "Part", "Art", "Sect", "Div", "BlockQuote", "Caption", "TOC", "TOCI", "Index",
@@ -21,231 +17,18 @@ STANDARD = {
     "BibEntry", "Code", "Link", "Annot", "Ruby", "RB", "RT", "RP", "Warichu", "WT", "WP",
     "Figure", "Formula", "Form", "Title", "Aside", "FENote", "Sub", "Em", "Strong",
 }
+
+
 PARA_TAGS = {"P", "H", "H1", "H2", "H3", "H4", "H5", "H6", "Caption", "TOCI", "Note", "BibEntry",
              "Formula", "Form", "Title", "FENote", "Code", "Quote"}
+
+
 INLINE_TAGS = {"Span", "Link", "Reference", "Annot", "Ruby", "RB", "RT", "RP", "Warichu", "WT", "WP",
                "Sub", "Em", "Strong", "Lbl", "LBody"}
+
+
 BULLET_CHARS = set("•▪▫■□●○◦❖➢✓✔∙·⁃-–—o➤►→♦◆*")
 
-
-# ------------------------------------------------------------------ block model
-
-class Run:
-    __slots__ = ("text", "fmt", "kind", "extra")
-
-    def __init__(self, text="", fmt=None, kind="t", extra=None):
-        self.text, self.fmt, self.kind, self.extra = text, fmt, kind, extra
-
-
-Fmt = collections.namedtuple("Fmt", "font size bold italic color underline vert link", defaults=(None,))
-
-
-class Para:
-    def __init__(self, runs, style="Normal"):
-        self.runs, self.style = runs, style
-        self.align = None
-        self.left = self.first = 0.0
-        self.tabs = []
-        self.before = 0.0
-        self.line = None
-        self.num = None
-        self.page_break = False
-        self.top = self.bottom = 0.0
-        self.y_first = self.y_last = None   # baselines, for baseline-to-baseline spacing
-        self.x0 = self.x1 = None
-        self.fl = self.fw = None   # frame (page text area or table cell) left edge and width
-        self.float = False   # image paragraph positioned absolutely on the page
-        self.group = None    # (box, items): picture with shapes/text boxes drawn over it
-        self.rule = None     # (color, thickness): a stand-alone horizontal line
-        self.rtab = None     # right-aligned dot-leader tab position (table of contents)
-        self.right = 0.0
-        self.page0 = self.page1 = 0
-
-    def text(self):
-        return "".join(r.text for r in self.runs if r.kind == "t")
-
-
-class Cell:
-    def __init__(self, blocks, span=1, vmerge=None, header=False):
-        self.blocks, self.span, self.vmerge, self.header = blocks, span, vmerge, header
-        self.shade = None
-
-
-class Table:
-    def __init__(self, rows, widths, header_rows, indent, borders):
-        self.rows, self.widths, self.header_rows, self.indent, self.borders = rows, widths, header_rows, indent, borders
-        self.pad = 5.4
-        self.border_color, self.border_w = "000000", 0.5
-        self.x0 = self.x1 = None
-        self.float = False
-        self.before = 0.0
-        self.page_break = False
-        self.top = self.bottom = 0.0
-        self.page0 = self.page1 = 0
-
-
-class Section:
-    """A run of PDF pages sharing page size, header/footer and page numbering."""
-
-    def __init__(self, start, end, w, h):
-        self.start, self.end, self.w, self.h = start, end, w, h
-        self.margins = (72.0, 72.0, 72.0, 72.0)  # top, right, bottom, left
-        self.header_dist = self.footer_dist = 36.0
-        self.header, self.footer = [], []
-        self.first_header = self.first_footer = None   # set -> different first page (titlePg)
-        self.pg_start = None                          # page-number restart value
-
-
-class Document:
-    def __init__(self):
-        self.blocks = []
-        self.sections = []
-        self.page_section = []   # page index -> section index
-        self.bullets = {}  # bullet char -> numId
-        self.normal = Fmt("Calibri", 11.0, False, False, None, False, None)
-
-    def sec(self, page):
-        return self.sections[self.page_section[min(max(page, 0), len(self.page_section) - 1)]]
-
-    def frame(self, page):
-        s = self.sec(page)
-        return s.margins[3], s.w - s.margins[1]
-
-
-# ------------------------------------------------------------------ images (§8.9)
-
-def _png(w, h, color_type, bit_depth, raw_rows, row_bytes, palette=None, trns=None):
-    def chunk(tag, data):
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-    lines = bytearray()
-    for r in range(h):
-        lines.append(0)
-        lines += raw_rows[r * row_bytes:(r + 1) * row_bytes]
-    out = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, bit_depth, color_type, 0, 0, 0))
-    if palette:
-        out += chunk(b"PLTE", palette)
-    if trns:
-        out += chunk(b"tRNS", trns)
-    return out + chunk(b"IDAT", zlib.compress(bytes(lines), 6)) + chunk(b"IEND", b"")
-
-
-def _cmyk_to_rgb(buf):
-    out = bytearray(len(buf) // 4 * 3)
-    j = 0
-    for i in range(0, len(buf) - 3, 4):
-        c, m, y, k = buf[i], buf[i + 1], buf[i + 2], buf[i + 3]
-        out[j] = 255 - min(255, c + k)
-        out[j + 1] = 255 - min(255, m + k)
-        out[j + 2] = 255 - min(255, y + k)
-        j += 3
-    return bytes(out)
-
-
-_INLINE_ABBR = {"W": "Width", "H": "Height", "BPC": "BitsPerComponent", "CS": "ColorSpace", "F": "Filter",
-                "DP": "DecodeParms", "D": "Decode", "IM": "ImageMask", "I": "Interpolate"}
-_CS_ABBR = {"G": "DeviceGray", "RGB": "DeviceRGB", "CMYK": "DeviceCMYK", "I": "Indexed"}
-
-
-def image_data(doc, stream, inline=False):
-    """Image XObject -> (ext, bytes) in a format Word can embed, or None.
-
-    ponytail: JPX/JBIG2/CCITT images are skipped, SMask alpha only for 8-bit non-indexed
-    images, Lab/DeviceN treated as gray/RGB by component count.
-    """
-    d = {(_INLINE_ABBR.get(k, k) if inline else k): v for k, v in stream.dict.items()}
-    r = lambda k, dflt=None: doc.resolve(d.get(k, dflt))
-    w, h = int(r("Width", 0) or 0), int(r("Height", 0) or 0)
-    if w <= 0 or h <= 0:
-        return None
-    filters = r("Filter")
-    if isinstance(filters, list):
-        filters = [doc.resolve(f) for f in filters]
-    parms = r("DecodeParms")
-    data, img_filter = decode_filters(stream.raw, filters, parms)
-    if img_filter in ("DCTDecode", "DCT"):
-        return "jpeg", data
-    if img_filter:
-        return None
-    bpc = int(r("BitsPerComponent", 8) or 8)
-    cs = r("ColorSpace", "DeviceGray")
-    if inline and isinstance(cs, str):
-        cs = _CS_ABBR.get(cs, cs)
-        if cs not in ("DeviceGray", "DeviceRGB", "DeviceCMYK", "Indexed"):
-            cs = doc.r(doc.r({}, "ColorSpace", {}), cs, "DeviceRGB")
-    decode = r("Decode")
-    palette = None
-    ncomp, invert = 1, False
-    kind = cs[0] if isinstance(cs, list) and cs else cs
-    kind = doc.resolve(kind)
-    if kind == "Indexed" and isinstance(cs, list) and len(cs) >= 4:
-        base = doc.resolve(cs[1])
-        base_kind = doc.resolve(base[0]) if isinstance(base, list) else base
-        bn = 3
-        if base_kind in ("DeviceGray", "CalGray", "G"):
-            bn = 1
-        elif base_kind in ("DeviceCMYK", "CMYK"):
-            bn = 4
-        elif base_kind == "ICCBased":
-            bn = doc.r(doc.resolve(base[1]), "N", 3)
-        look = doc.resolve(cs[3])
-        look = doc.stream_data(look) if isinstance(look, Stream) else (look or b"")
-        hival = int(doc.resolve(cs[2]) or 0)
-        look = look[:(hival + 1) * bn]
-        if bn == 4:
-            look = _cmyk_to_rgb(look)
-        elif bn == 1:
-            look = bytes(b for g in look for b in (g, g, g))
-        palette = look or b"\0\0\0"
-    elif kind in ("DeviceRGB", "CalRGB", "Lab", "RGB"):
-        ncomp = 3
-    elif kind in ("DeviceCMYK", "CMYK"):
-        ncomp = 4
-    elif kind == "ICCBased":
-        ncomp = doc.r(doc.resolve(cs[1]), "N", 3)
-    elif kind in ("Separation",):
-        ncomp, invert = 1, True
-    elif kind == "DeviceN" and isinstance(cs, list):
-        ncomp = len(doc.resolve(cs[1]) or [1])
-        if ncomp not in (1, 3, 4):
-            return None
-    if isinstance(decode, list) and len(decode) >= 2 and decode[0] == 1 and decode[1] == 0:
-        invert = not invert
-    if palette is not None:
-        row_bytes = (w * bpc + 7) // 8
-        if bpc not in (1, 2, 4, 8):
-            return None
-        return "png", _png(w, h, 3, bpc, data, row_bytes, palette=palette)
-    row_bytes = (w * ncomp * bpc + 7) // 8
-    if len(data) < row_bytes * h:
-        data = data + b"\0" * (row_bytes * h - len(data))
-    data = data[:row_bytes * h]
-    if invert:
-        data = bytes(255 - b for b in data)
-    if ncomp == 4:
-        if bpc != 8:
-            return None
-        data, ncomp = _cmyk_to_rgb(data), 3
-        row_bytes = w * 3
-    if bpc not in (1, 2, 4, 8, 16) or (ncomp == 3 and bpc < 8):
-        return None
-    color_type = 0 if ncomp == 1 else 2
-    smask = doc.resolve(d.get("SMask"))
-    if isinstance(smask, Stream) and bpc == 8 and not inline:
-        sw, sh = doc.r(smask, "Width", 0), doc.r(smask, "Height", 0)
-        sdata, sf = decode_filters(smask.raw, doc.r(smask, "Filter"), doc.r(smask, "DecodeParms"))
-        if not sf and sw == w and sh == h and doc.r(smask, "BitsPerComponent", 8) == 8 and len(sdata) >= w * h:
-            merged = bytearray()
-            for y in range(h):
-                row = data[y * row_bytes:(y + 1) * row_bytes]
-                arow = sdata[y * w:(y + 1) * w]
-                for x in range(w):
-                    merged += row[x * ncomp:(x + 1) * ncomp]
-                    merged.append(arow[x])
-            return "png", _png(w, h, 4 if ncomp == 1 else 6, 8, bytes(merged), w * (ncomp + 1))
-    return "png", _png(w, h, color_type, bpc, data, row_bytes)
-
-
-# ------------------------------------------------------------------ text assembly
 
 def _fmt(span, underline=False, vert=None):
     f = span.font
@@ -411,8 +194,6 @@ class Builder:
             if gaps:
                 p.line = gaps[len(gaps) // 2]
 
-
-# ------------------------------------------------------------------ tagged path
 
 class TaggedConverter(Builder):
     def __init__(self, pdf, out, page_contents, pages):
@@ -1154,6 +935,7 @@ class TaggedConverter(Builder):
                 for dr in range(rs):
                     if r + dr < nrows:
                         out_rows[r + dr][c + dc] = "skip"
+        self._cell_borders(out_rows, placed, bounds, ncols, nrows)
         final_rows = []
         for row in out_rows:
             cells = []
@@ -1191,9 +973,11 @@ class TaggedConverter(Builder):
         if ys:
             y0, y1 = min(ys), max(ye)
             xs = []
-            for rx0, ry0, rx1, ry1, _, _ in self.pc[page].rects:
+            for rx0, ry0, rx1, ry1, _, filled in self.pc[page].rects:
                 if rx1 - rx0 <= 2.5 and ry1 - ry0 > 4 and ry1 > y0 - 4 and ry0 < y1 + 4:
                     xs.append((rx0 + rx1) / 2)
+                elif not filled and rx1 - rx0 > 2.5 and ry1 - ry0 > 4 and ry1 > y0 - 4 and ry0 < y1 + 4:
+                    xs += [rx0, rx1]   # sides of a stroked box
             xs.sort()
             cl = []
             for x in xs:
@@ -1234,7 +1018,117 @@ class TaggedConverter(Builder):
             b.append(max(x - 5.4, b[-1] + 8))
         right = max([x for x in col_x1 if x is not None] + [b[-1] + 30]) + 5.4
         b.append(max(right, b[-1] + 8))
+        if ys:  # outer box sides drawn as rules: use them for the table's outer edges
+            vx = sorted((rx0 + rx1) / 2 for rx0, ry0, rx1, ry1, _, _ in self.pc[page].rects
+                        if rx1 - rx0 <= 2.5 and ry1 - ry0 > 2 and ry1 > y0 - 4 and ry0 < y1 + 4)
+            # nearest drawn side at or beyond the text edge (a box is often wider than its text)
+            lo = [x for x in vx if x < b[1] - 8 and x <= b[0] + 15]
+            hi = [x for x in vx if x > b[-2] + 8 and x >= b[-1] - 15]
+            if lo:
+                b[0] = max(lo)
+            if hi:
+                b[-1] = min(hi)
         return b
+
+    def _cell_borders(self, out_rows, placed, bounds, ncols, nrows):
+        """Per-cell borders: an edge gets a line only where the PDF draws one along it
+        (forms often box a table but leave inner lines out, or rule only some rows)."""
+        band = {}   # row -> (page, top, bottom) of its text
+        for p in placed:
+            txt = [i for i in p[6] if hasattr(i, "text") and i.text.strip()]
+            if not txt or p[3] != 1:
+                continue
+            pg = min(i.page for i in txt)
+            t, b = min(i.top for i in txt if i.page == pg), max(i.bottom for i in txt if i.page == pg)
+            o = band.get(p[0])
+            band[p[0]] = (pg, t, b) if o is None or (pg, t) < (o[0], o[1]) else (o[0], o[1], max(o[2], b) if o[0] == pg else o[2])
+        if not band:
+            return
+        rules = {}
+
+        def page_rules(pg):
+            if pg not in rules:
+                H, V = [], []
+                for x0, y0, x1, y1, color, filled in self.pc[pg].rects:
+                    w, h = x1 - x0, y1 - y0
+                    if h <= 2.5 and w > 2:
+                        H.append(((y0 + y1) / 2, x0, x1, color, max(h, 0.25)))
+                    elif w <= 2.5 and h > 2:
+                        V.append(((x0 + x1) / 2, y0, y1, color, max(w, 0.25)))
+                    elif not filled and w > 2.5 and h > 2.5:   # stroked box
+                        H += [(y0, x0, x1, color, 0.5), (y1, x0, x1, color, 0.5)]
+                        V += [(x0, y0, y1, color, 0.5), (x1, y0, y1, color, 0.5)]
+                rules[pg] = (H, V)
+            return rules[pg]
+
+        def hline(pg, ylo, yhi, x0, x1):
+            best = None
+            for y, a, b, color, w in page_rules(pg)[0]:
+                if ylo - 1 <= y <= yhi + 1:
+                    cover = min(b, x1) - max(a, x0)
+                    if cover >= 0.6 * (x1 - x0) and (best is None or cover > best[0]):
+                        best = (cover, color, w)
+            return best[1:] if best else None
+
+        def vline(pg, x, ytop, ybot):
+            near = [(a, b, color, w) for vx, a, b, color, w in page_rules(pg)[1] if abs(vx - x) < 3.5]
+            cover = sum(max(0.0, min(b, ybot) - max(a, ytop)) for a, b, _, _ in near)
+            if near and cover >= 0.5 * max(ybot - ytop, 1):
+                _, _, color, w = max(near, key=lambda n: min(n[1], ybot) - max(n[0], ytop))
+                return (color, w)
+            return None
+
+        def row_band(r):
+            if r in band:
+                return band[r]
+            above = next((band[k] for k in range(r - 1, -1, -1) if k in band), None)
+            below = next((band[k] for k in range(r + 1, nrows) if k in band), None)
+            if above and below and above[0] == below[0]:
+                return (above[0], above[2] + 1, below[1] - 1)
+            return None
+
+        for p in placed:
+            r, c, cs, rs = p[0], p[1], p[2], p[3]
+            first, last = row_band(r), row_band(r + rs - 1)
+            cell = out_rows[r][c]
+            if not isinstance(cell, Cell) or first is None or last is None:
+                continue
+            x0, x1 = bounds[c], bounds[min(c + cs, ncols)]
+            prev = row_band(r - 1) if r > 0 else None
+            nxt = row_band(r + rs) if r + rs < nrows else None
+            top_lo = prev[2] if prev and prev[0] == first[0] else first[1] - 25
+            # the table's closing line may sit well below its last text (tall empty last row)
+            bot_hi = nxt[1] if nxt and nxt[0] == last[0] else last[2] + (60 if r + rs == nrows else 25)
+            edges = {
+                "top": hline(first[0], top_lo, first[1], x0, x1),
+                "bottom": hline(last[0], last[2], bot_hi, x0, x1),
+                "left": vline(first[0], x0, first[1], first[2]) if first[0] == last[0] else vline(first[0], x0, first[1], first[2]),
+                "right": vline(first[0], x1, first[1], first[2]),
+            }
+            # merged rows: restart cell takes top/sides, the last row's cell takes the bottom
+            cell.borders = {k: v for k, v in edges.items() if k != "bottom" or rs == 1}
+            for k in range(1, rs):
+                cont = out_rows[r + k][c]
+                if isinstance(cont, Cell):
+                    cont.borders = {"left": edges["left"], "right": edges["right"]}
+                    if k == rs - 1:
+                        cont.borders["bottom"] = edges["bottom"]
+        # rows without text take the sides of the cell above; the table's last row also
+        # takes over the closing line underneath it
+        for r in range(nrows):
+            for c, cell in enumerate(out_rows[r]):
+                if isinstance(cell, Cell) and cell.borders is None and cell.vmerge != "continue" and r > 0:
+                    above = out_rows[r - 1][c]
+                    if isinstance(above, Cell) and above.borders is not None:
+                        cell.borders = {"left": above.borders.get("left"), "right": above.borders.get("right")}
+                        if r == nrows - 1:
+                            if above.borders.get("bottom"):
+                                cell.borders["bottom"] = above.borders.pop("bottom")
+                            else:
+                                ref = row_band(r - 1)
+                                if ref:
+                                    x0, x1 = bounds[c], bounds[min(c + cell.span, ncols)]
+                                    cell.borders["bottom"] = hline(ref[0], ref[2], ref[2] + 60, x0, x1)
 
     def _header_repeats(self, head_sigs, first_page, last_page):
         """Did the source repeat the header rows on the table's continuation page?
@@ -1493,61 +1387,6 @@ def _pdf_text(b):
     return b.decode("latin-1")
 
 
-# ------------------------------------------------------------------ untagged fallback
-
-class GeometryConverter(Builder):
-    """ponytail: untagged PDFs get line/paragraph/heading/bullet recovery only;
-    no table detection. Upgrade: grid from ruling lines in PageContent.rects."""
-
-    def convert(self):
-        blocks = []
-        body_size = self.out.normal.size
-        for pc in self.pc:
-            claimed = TaggedConverter._claim_overlays(self, pc)
-            items = [s for s in pc.spans if s.art is None and s.text and id(s) not in claimed]
-            lines = _lines(items)
-            imgs = sorted((i for i in pc.images if i.art is None), key=lambda i: i.y0)
-            paras, cur = [], []
-            for ln in lines:
-                if cur:
-                    prev = cur[-1]
-                    gap = ln[0].y - prev[0].y
-                    pitch = max(s.size for s in prev) * 1.6
-                    starts_item = ln[0].text.strip()[:1] in BULLET_CHARS
-                    if gap > pitch or gap < 0 or starts_item or abs(ln[0].x0 - prev[0].x0) > 40 \
-                            or max(s.size for s in ln) != max(s.size for s in prev):
-                        paras.append(cur)
-                        cur = []
-                cur.append(ln)
-            if cur:
-                paras.append(cur)
-            entries = [(p[0][0].y, "p", p) for p in paras] + [(i.y0, "i", i) for i in imgs]
-            entries.sort(key=lambda e: e[0])
-            for _, kind, obj in entries:
-                if kind == "i":
-                    TaggedConverter.images(self, [obj], blocks, None)
-                    continue
-                spans = [s for ln in obj for s in ln]
-                text = "".join(s.text for s in spans).strip()
-                size = max(s.size for s in spans)
-                style = "Normal"
-                if size >= body_size * 1.15 and len(text) < 120:
-                    style = "Heading1" if size >= body_size * 1.5 else "Heading2"
-                bullet = text[:1] in BULLET_CHARS and len(text) > 2
-                if bullet:
-                    first = spans[0]
-                    first.text = first.text.lstrip()[1:].lstrip()
-                    spans = [s for s in spans if s.text] or spans
-                p = self.para_from_spans(spans, style)
-                if p:
-                    if bullet:
-                        p.num = (self.out.bullets.setdefault(text[0], len(self.out.bullets) + 1), 0)
-                    blocks.append(p)
-        return blocks
-
-
-# ------------------------------------------------------------------ driver
-
 def _text_right(spans, page_w):
     """Right edge of the text area: justified lines all end there, so it is the most
     common line end. (A percentile is pulled outwards by tables wider than the text.)"""
@@ -1571,16 +1410,8 @@ def _percentile(vals, q):
     return vals[min(len(vals) - 1, max(0, int(len(vals) * q)))]
 
 
-def build_document(pdf, progress=None):
-    pages = pdf.pages()
-    if not pages:
-        raise ValueError("PDF has no pages")
-    interp = Interpreter(pdf)
-    pcs = []
-    for i, p in enumerate(pages):
-        pcs.append(interp.run_page(p, i))
-        if progress:
-            progress(i + 1, len(pages))
+def build_document(pdf, pcs, pages):
+    """Tagged PDF -> Document. pcs: interpreted pages (content.Interpreter)."""
     out = Document()
     body = [s for pc in pcs for s in pc.spans if s.art is None and s.text.strip()]
     if body:
@@ -1588,15 +1419,12 @@ def build_document(pdf, progress=None):
         sizes = collections.Counter(round(s.size * 2) / 2 for s in body for _ in range(weight(s)))
         fams = collections.Counter(s.font.family for s in body for _ in range(weight(s)))
         out.normal = Fmt(fams.most_common(1)[0][0], sizes.most_common(1)[0][0], False, False, None, False, None)
-
-    tagged = pdf.r(pdf.catalog, "StructTreeRoot") is not None and any(
-        s.mcid is not None for pc in pcs for s in pc.spans)
-    hf = _sections(out, pcs, pages, tagged)
-    conv = TaggedConverter(pdf, out, pcs, pages) if tagged else GeometryConverter(pdf, out, pcs)
+    hf = _sections(out, pcs, pages)
+    conv = TaggedConverter(pdf, out, pcs, pages)
     _fill_headers(conv, out, hf, len(pages))
     out.blocks = conv.convert()
     _spacing(out)
-    out.tagged = tagged
+    out.tagged = True
     info = pdf.r(pdf.trailer, "Info", {}) or {}  # document information dictionary (§14.3.3)
     out.title = _pdf_text(info.get("Title")) if isinstance(info.get("Title"), bytes) else ""
     out.author = _pdf_text(info.get("Author")) if isinstance(info.get("Author"), bytes) else ""
@@ -1610,7 +1438,7 @@ class _PageHF:
     __slots__ = ("h", "f", "hi", "fi", "hsig", "fsig", "shown", "total")
 
 
-def _sections(out, pcs, pages, tagged):
+def _sections(out, pcs, pages):
     """Split pages into DOCX sections wherever page size, header text or page
     numbering (restart, e.g. 'Page 1 of 20' per part) changes."""
     n = len(pcs)
@@ -1619,7 +1447,7 @@ def _sections(out, pcs, pages, tagged):
         return re.sub(r"\d+", "#", re.sub(r"\s+", " ", "".join(s.text for s in spans))).strip()
 
     info = []
-    for pc, pg in zip(pcs, pages):
+    for pi, (pc, pg) in enumerate(zip(pcs, pages)):
         H = pg.height
         x = _PageHF()
         x.h, x.f, x.hi, x.fi = [], [], [], []
@@ -1631,23 +1459,10 @@ def _sections(out, pcs, pages, tagged):
                 z = "h" if a == "Header" else "f" if a == "Footer" else \
                     ("h" if y1 < H * 0.12 else "f" if y0 > H * 0.88 else None) \
                     if a in ("Pagination", "Artifact", "Layout") else None
-            elif not tagged:
-                z = "h" if y1 < H * 0.08 else "f" if y0 > H * 0.92 else None
             if z:
                 getattr(x, z + ("" if hasattr(o, "text") else "i")).append(o)
         x.hsig, x.fsig = norm(x.h), norm(x.f)
         info.append(x)
-
-    if not tagged:  # untagged: only text repeated on several pages is header/footer
-        for attr in ("h", "f"):
-            cnt = collections.Counter(getattr(x, attr + "sig") for x in info)
-            for x in info:
-                if n > 1 and cnt[getattr(x, attr + "sig")] < 2:
-                    setattr(x, attr, [])
-                    setattr(x, attr + "i", [])
-                    setattr(x, attr + "sig", "")
-                for o in getattr(x, attr) + getattr(x, attr + "i"):
-                    o.art = "hf"
 
     for x in info:
         txt = re.sub(r"(?<=\d)\s+(?=\d)", "", " ".join(s.text for s in sorted(x.f + x.h, key=lambda s: (round(s.y), s.x0))))
@@ -1853,4 +1668,3 @@ def _spacing(out):
 def _size(p):
     sizes = [r.fmt.size for r in p.runs if r.kind == "t" and r.fmt]
     return max(sizes) if sizes else 11.0
-
