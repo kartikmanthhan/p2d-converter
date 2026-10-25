@@ -121,6 +121,3 @@ The right strategy is chosen automatically for every file.
 ## License
 
 MIT. See [LICENSE](LICENSE).
-## License
-
-MIT. See [LICENSE](LICENSE).
