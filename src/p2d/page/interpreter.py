@@ -221,7 +221,9 @@ class Interpreter:
                     continue
                 pts = [self._page_pt(*apply(gs.ctm, x, y)) for x, y in sp]
                 xs, ys = [p[0] for p in pts], [p[1] for p in pts]
-                out.rects.append((min(xs), min(ys), max(xs), max(ys), gs.fill, filled))
+                # a stroked-only path shows the stroke color (the fill color may be anything,
+                # e.g. white left over from painting the page background)
+                out.rects.append((min(xs), min(ys), max(xs), max(ys), gs.fill if filled else gs.stroke, filled))
             if not segs:
                 return
             tsegs, xs, ys = [], [], []

@@ -100,6 +100,8 @@ identical in both lives once in `layout/common.py` and `layout/headers.py`.
 | Callouts and shapes drawn over images | ✓ | ✓ |
 | Headers and footers with live page numbers | ✓ | ✓ |
 | Sections (page size, orientation, numbering restarts) | ✓ | ✓ |
+| Page breaks where the PDF's pages break | ✓ | ✓ |
+| Page frames (a border drawn around a page) | | ✓ |
 | Clickable links (web and e-mail) | ✓ | ✓ |
 | Table of contents with dot leaders | ✓ | ✓ |
 
@@ -161,9 +163,13 @@ Bump `__version__` in `src/p2d/__init__.py`, then push a matching tag (`v0.1.0`)
   ("cross-functional"). Computer Modern fonts are written as *Latin Modern*; install it
   (free, [GUST](https://www.gust.org.pl/projects/e-foundry/latin-modern)) to see the original
   look, otherwise Word falls back to Times New Roman.
-- **Layout differences:** Word and PDF lay text out differently, so page breaks can shift
-  slightly, especially when a font used in the PDF is not installed on the computer
-  opening the `.docx`.
+- **Layout differences:** each PDF page starts a new page in Word, except after a page filled
+  to its bottom, where the text flows on (Word may need a line more than the PDF, and a forced
+  break would leave that line alone on a page). Fonts the PDF only names generically
+  ("CIDFont+F2") are identified from the embedded font file; Liberation and the PDF standard
+  fonts are written as their metric twins (Times New Roman, Arial, Courier New). A font missing
+  on the computer opening the `.docx` (for example Aptos outside Office 365) still changes line
+  breaks, and with them page breaks.
 - **Microsoft Word view:** if pages appear without gaps and headers/footers seem missing,
   Word's "hide white space" view is on; double-click the line between two pages, or turn
   on *Word › Preferences › View › Show white space between pages in Print Layout view*.

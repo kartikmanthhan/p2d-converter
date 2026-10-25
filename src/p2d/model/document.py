@@ -33,6 +33,7 @@ class Para:
         self.rtab = None     # right-aligned tab position: table of contents, or text set flush right
         self.rtab_leader = "dot"  # leader before the right tab (None: blank)
         self.spacer = None   # fixed-height empty paragraph (points)
+        self.frames = []     # rectangles drawn around the page: (x0, y0, x1, y1, color, width) in page points
         self.right = 0.0
         self.page0 = self.page1 = 0
 

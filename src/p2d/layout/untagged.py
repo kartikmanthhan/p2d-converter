@@ -30,39 +30,29 @@ class UntaggedConverter(Builder):
         blocks = []
         body_size = self.out.normal.size
         bands = getattr(self.out, "hf_bands", None)
+        page_rules = _page_rules(self.pc)
         for pi, pc in enumerate(self.pc):
             claimed = self._claim_overlays(pc)
             items = [s for s in pc.spans if s.art is None and s.text and id(s) not in claimed]
             hb, ft = bands[pi] if bands else (0.0, pc.page.height)
-            tables, used = _grid_tables(self, items, [r for r in pc.rects if r[1] >= hb - 1 and r[3] <= ft + 1], pi)
+            rects = _join_pieces(pc.rects)
+            frames, rects = _page_frames(rects, items, pc)
+            tables, used = _grid_tables(self, items, [r for r in rects if r[1] >= hb - 1 and r[3] <= ft + 1], pi)
             items = [s for s in items if id(s) not in used]
             lines = _lines(items)
             imgs = sorted((i for i in pc.images if i.art is None), key=lambda i: i.y0)
             rules = [r for r in (_rule_from_line(self, ln, pi) for ln in lines) if r]
             lines = [ln for ln in lines if not _rule_from_line(self, ln, pi)]
-            drawn = _drawn_rules(self, pc, pi, tables, items, hb, ft)
-            col_right = _column_rights(lines)
-            paras, cur = [], []
-            for ln in lines:
-                if cur:
-                    prev = cur[-1]
-                    gap = ln[0].y - prev[0].y
-                    pitch = max(s.size for s in prev) * 1.6
-                    starts_item = _bullet(ln) is not None
-                    if gap > pitch or gap < 0 or starts_item or abs(ln[0].x0 - prev[0].x0) > 40 \
-                            or max(s.size for s in ln) != max(s.size for s in prev) \
-                            or (_ends_short(prev, ln, _local_right(cur, ln, imgs, col_right(prev)))
-                                and not _mid_sentence(prev, ln)) \
-                            or _weight(prev) * _weight(ln) == -1 \
-                            or _tabbed(prev) or _tabbed(ln) or _run_in_label(prev, ln) \
-                            or any(prev[0].y < r.top < ln[0].y - 0.5 * ln[0].size for r in drawn):
-                        paras.append(cur)
-                        cur = []
-                cur.append(ln)
-            if cur:
-                paras.append(cur)
+            drawn = _drawn_rules(self, pc, pi, tables, items, hb, ft, page_rules, rects)
+            paras = _paragraphs(lines, imgs, drawn, _column_rights(lines))
             entries = [(p[0][0].y, "p", p) for p in paras] + [(i.y0, "i", i) for i in imgs] + \
                 [(t.top, "t", t) for t in tables] + [(r.top, "t", r) for r in rules + drawn]
+            if frames:  # drawn behind the page by a 1pt paragraph that starts the page
+                fp = Para([])
+                fp.frames = frames
+                fp.top = fp.bottom = self.out.sec(pi).margins[0]
+                fp.page0 = fp.page1 = pi
+                entries.append((-1e9, "t", fp))
             entries.sort(key=lambda e: e[0])
             for _, kind, obj in entries:
                 if kind == "t":
@@ -174,14 +164,14 @@ class UntaggedConverter(Builder):
         # a tab stop wherever the PDF has text after a wide gap, so columns line up
         p.tabs = _merge_tabs(p.tabs + [r.extra - fl for r in p.runs
                                        if r.kind == "tab" and isinstance(r.extra, (int, float))])
-        # short text after a long gap, ending at the right margin (a date set flush right): a right
+        # short text after a long gap, ending at (or past) the right margin (a date set flush right): a right
         # tab at the margin keeps it there whatever font Word substitutes for the PDF's. (A column
         # value that merely runs up to the margin is longer than its gap and keeps its left tab.)
         tab_xs = [r.extra - fl for r in p.runs if r.kind == "tab" and isinstance(r.extra, (int, float))]
         ink = [s for s in lines[0] if s.text.strip()]
         after = [s for s in ink if s.ix0 >= tab_xs[-1] + fl - 1] if tab_xs else []
         before = [s for s in ink if s.ix1 <= tab_xs[-1] + fl + 1] if tab_xs else []
-        if len(lines) == 1 and after and before and p.rtab is None and abs(rights[0] - fr) < 4 \
+        if len(lines) == 1 and after and before and p.rtab is None and rights[0] > fr - 4 \
                 and rights[0] - after[0].ix0 < after[0].ix0 - max(s.ix1 for s in before):
             p.tabs = [t for t in p.tabs if t < tab_xs[-1] - 1]
             p.rtab, p.rtab_leader = fr - fl, None
@@ -271,6 +261,12 @@ def build_document(pdf, pcs, pages):
     return out
 
 
+def _vpos(y, height):
+    """Position key for repeated content: from the top in the upper half of the page, from the
+    bottom in the lower half, so a footer matches across portrait and landscape pages."""
+    return round(y / 3) if y < height / 2 else -round((height - y) / 3)
+
+
 def _repeated_hf(pcs, pages):
     """Untagged PDFs: text lines and pictures repeated at the same place on at least half
     the pages are header (above the page's own content) or footer (below it). Marks them
@@ -278,14 +274,14 @@ def _repeated_hf(pcs, pages):
     n = len(pcs)
     need = max(2, (n + 1) // 2)
     keyed, cnt = [], collections.Counter()
-    for pc in pcs:
+    for pc, pg in zip(pcs, pages):
         items = []
         for ln in _lines(sorted((s for s in pc.spans if s.text.strip() and s.art is None),
                                 key=lambda s: (round(s.y), s.x0))):
             items.append((("t", re.sub(r"\d+", "#", re.sub(r"\s+", " ", "".join(s.text for s in ln))).strip(),
-                           round(ln[0].y / 3)), ln))
+                           _vpos(ln[0].y, pg.height)), ln))
         for im in pc.images:
-            items.append((("i", round(im.x0 / 3), round(im.y0 / 3), round((im.x1 - im.x0) / 3),
+            items.append((("i", round(im.x0 / 3), _vpos(im.y0, pg.height), round((im.x1 - im.x0) / 3),
                            round((im.y1 - im.y0) / 3)), [im]))
         keyed.append(items)
         for k in {k for k, _ in items}:
@@ -318,6 +314,35 @@ def _repeated_hf(pcs, pages):
                 s.art = "Header"
         bands.append((hb, ft))
     return bands
+
+
+def _paragraphs(lines, imgs, drawn, col_right, slack=None, cell=None):
+    """Visual lines -> paragraphs (lists of lines): a new paragraph starts at a vertical gap, a
+    bullet, an indent change, a size change, a line that ended short, a bold/plain switch, a line
+    of columns, a run-in label or a drawn rule. col_right(line) -> right edge of the line's column;
+    slack: room to spare for 'ended short' (default two ems, as that edge is only estimated).
+    cell: (left, right) of a table cell: there a line only runs on into the next when it fills
+    most of the cell, since cells often hold short lines of separate items (name, title, e-mail)."""
+    paras, cur = [], []
+    for ln in lines:
+        if cur:
+            prev = cur[-1]
+            gap = ln[0].y - prev[0].y
+            pitch = max(s.size for s in prev) * 1.6
+            if gap > pitch or gap < 0 or _bullet(ln) is not None or abs(ln[0].x0 - prev[0].x0) > 40 \
+                    or max(s.size for s in ln) != max(s.size for s in prev) \
+                    or (_ends_short(prev, ln, _local_right(cur, ln, imgs, col_right(prev)), slack)
+                        and not _mid_sentence(prev, ln)) \
+                    or _weight(prev) * _weight(ln) == -1 \
+                    or _tabbed(prev) or _tabbed(ln) or _run_in_label(prev, ln) \
+                    or any(prev[0].y < r.top < ln[0].y - 0.5 * ln[0].size for r in drawn) \
+                    or (cell and max(s.ix1 for s in _ink(prev)) - cell[0] < 0.8 * (cell[1] - cell[0])):
+                paras.append(cur)
+                cur = []
+        cur.append(ln)
+    if cur:
+        paras.append(cur)
+    return paras
 
 
 def _ink(ln):
@@ -367,7 +392,7 @@ def _first_word_end(ln):
     return end
 
 
-def _ends_short(prev, ln, right):
+def _ends_short(prev, ln, right, slack=None):
     """The previous line stopped although the next line's first word would have fitted after it,
     with two ems to spare: the line break was deliberate, so a new paragraph starts. (Wrapped
     running text never does this; the ems absorb that `right` underestimates the wrap width.)"""
@@ -376,7 +401,8 @@ def _ends_short(prev, ln, right):
         return False
     word_w = _first_word_end(ln) - ink[0].ix0
     last = _ink(prev)[-1]
-    return max(s.ix1 for s in _ink(prev)) + max(last.space_w, 1.0) + word_w + 2 * last.size < right
+    slack = 2 * last.size if slack is None else slack
+    return max(s.ix1 for s in _ink(prev)) + max(last.space_w, 1.0) + word_w + slack < right
 
 
 _LABEL = re.compile(r"^[(\[]?([0-9]+(\.[0-9]+)*|[a-zA-Z]|[ivxlcdmIVXLCDM]+)[.):\]]?$")
@@ -416,23 +442,93 @@ def _weight(ln):
     return 1 if all(bold) else -1 if not any(bold) else 0
 
 
-def _drawn_rules(conv, pc, page, tables, spans, hb, ft):
+def _page_rules(pcs):
+    """Heights of horizontal lines drawn on most pages (the line above a footer, below a
+    letterhead): page decoration, not part of any page's text."""
+    count = collections.Counter()
+    for pc in pcs:
+        count.update({_vpos((r[1] + r[3]) / 2, pc.page.height) for r in pc.rects if r[3] - r[1] <= 3 and r[2] - r[0] > 100})
+    return {y for y, n in count.items() if n >= 3 and n >= 0.5 * len(pcs)}
+
+
+def _join_pieces(rects):
+    """Thin lines drawn in pieces (a page border drawn line by line, a dashed rule) -> one rect per
+    continuous line, so grids and frames see their sides whole."""
+    out, groups = [], collections.defaultdict(list)
+    for r in rects:
+        x0, y0, x1, y1, color, filled = r
+        w, h = x1 - x0, y1 - y0
+        if w <= 2.5 and h >= w:
+            groups[("v", round((x0 + x1)), color)].append((y0, y1, r))
+        elif h <= 2.5 and w > h:
+            groups[("h", round((y0 + y1)), color)].append((x0, x1, r))
+        else:
+            out.append(r)
+    for (kind, _, _), segs in groups.items():
+        segs.sort(key=lambda s: s[0])
+        a0, a1, first = segs[0]
+        for b0, b1, r in segs[1:] + [(None, None, None)]:
+            if b0 is not None and b0 <= a1 + 2:
+                a1 = max(a1, b1)
+                continue
+            x0, y0, x1, y1, color, filled = first
+            out.append((x0, a0, x1, a1, color, filled) if kind == "v" else (a0, y0, a1, y1, color, filled))
+            if b0 is not None:
+                a0, a1, first = b0, b1, r
+    return out
+
+
+def _page_frames(rects, spans, pc):
+    """Rectangles drawn around all of a page's text (a cover-page border, possibly double):
+    -> (frames as (x0, y0, x1, y1, color, width), the rects without their sides)."""
+    W, H = pc.page.width, pc.page.height
+    hs = [r for r in rects if r[3] - r[1] <= 2.5 and r[2] - r[0] >= 0.5 * W]
+    vs = [r for r in rects if r[2] - r[0] <= 2.5 and r[3] - r[1] >= 0.4 * H]
+    ink = [s for s in spans if s.text.strip()]
+    if not hs or not vs or not ink:
+        return [], rects
+    frames, sides = [], set()
+    for t in hs:
+        for b in hs:
+            if b[1] < t[1] + 0.4 * H or abs(t[0] - b[0]) > 1.5 or abs(t[2] - b[2]) > 1.5:
+                continue
+            side = lambda x: next((v for v in vs if abs((v[0] + v[2]) / 2 - x) < 1.5
+                                   and v[1] <= t[1] + 3 and v[3] >= b[3] - 3), None)
+            left, right = side(t[0]), side(t[2])
+            if not left or not right:
+                continue
+            inside = sum(1 for s in ink if t[0] <= s.ix0 and s.ix1 <= t[2] and t[1] <= s.top and s.bottom <= b[3])
+            if inside < 0.95 * len(ink):
+                continue
+            # lines across the inside (other than a double border's second line) make it a table
+            if any(t[1] + 8 < r[1] < b[1] - 8 and r[2] - r[0] > 0.8 * (t[2] - t[0]) for r in hs):
+                continue
+            frames.append((t[0], t[1], t[2], b[3], t[4], 0.75))
+            sides |= {id(t), id(b), id(left), id(right)}
+    return frames, [r for r in rects if id(r) not in sides]
+
+
+def _drawn_rules(conv, pc, page, tables, spans, hb, ft, page_rules=(), rects=None):
     """Stand-alone horizontal lines drawn in the body (section underlines, separators) ->
     bordered empty paragraphs. Table borders, text underlines and lines that meet a
     vertical line (boxes, grids that are not tables) are left out."""
     fl, fr = conv.out.frame(page)
-    verts = [r for r in pc.rects if r[2] - r[0] <= 2.5 and r[3] - r[1] > 2]
+    rects = pc.rects if rects is None else rects
+    verts = [r for r in rects if r[2] - r[0] <= 2.5 and r[3] - r[1] > 2]
     out, seen = [], []
-    for x0, y0, x1, y1, color, filled in pc.rects:
+    for x0, y0, x1, y1, color, filled in rects:
         if y1 - y0 > 3 or x1 - x0 < 0.35 * (fr - fl):
             continue
         y = (y0 + y1) / 2
-        if not hb - 1 <= y <= ft + 1:
+        # lines hugging the header or footer band (the line above a page footer) belong to it
+        if not hb + 12 <= y <= ft - 20 or _vpos(y, pc.page.height) in page_rules:
             continue
         if any(t.top - 2 <= y <= t.bottom + 2 and t.x0 - 2 <= x1 and x0 <= t.x1 + 2 for t in tables):
             continue
         if any(v[1] - 2 <= y <= v[3] + 2 and x0 - 2 <= v[0] <= x1 + 2 for v in verts):
             continue
+        if y > 0.75 * pc.page.height and not any(s.text.strip() and s.top > y for s in spans):
+            continue  # nothing of the body below it: the separator of a page footer
         if any(s.text.strip() and s.y - 1 <= y <= s.y + 0.45 * s.size and min(s.ix1, x1) - max(s.ix0, x0) > 0
                for s in spans):
             continue  # underline
@@ -526,6 +622,8 @@ def _grid_tables(conv, spans, rects, page):
 
     tables, used = [], set()
     fl, fr = conv.out.frame(page)
+    # colored areas (not lines, not the white page background) that can shade cells
+    fills = [r for r in rects if r[5] and r[4] and r[4] != "FFFFFF" and r[2] - r[0] > 4 and r[3] - r[1] > 4]
     for comp in comps.values():
         hs = [sg for sg in comp if sg[0] == "h"]
         vs = [sg for sg in comp if sg[0] == "v"]
@@ -593,12 +691,20 @@ def _grid_tables(conv, spans, rects, page):
                     continue
                 cs, rs, mine, (bx0, bx1, by0, by1) = g
                 blocks = []
-                for ln in _lines(sorted(mine, key=lambda s: (round(s.y), s.x0))):
-                    p = conv.para_from_spans(ln, "Normal", (bx0 + pad, bx1 - pad))
+                above = by0 + 3.0  # where the cell's text would start without any space above it
+                cell_lines = _lines(sorted(mine, key=lambda s: (round(s.y), s.x0)))
+                # a cell's text wraps at the cell edge, which is known exactly: little slack needed
+                for para in _paragraphs(cell_lines, [], [], lambda ln, r=bx1 - pad: r, slack=2.0,
+                                        cell=(bx0 + pad, bx1 - pad)):
+                    p = conv.para_from_spans([s for ln in para for s in ln], "Normal", (bx0 + pad, bx1 - pad))
                     if p:
-                        p.before = 0.0
+                        # keep the PDF's vertical gaps inside the cell (blank space between paragraphs,
+                        # a title placed halfway down a framed page)
+                        p.before = max(0.0, p.top - above - 2.0)
+                        above = p.bottom
                         blocks.append(p)
                 cell = Cell(blocks, cs, "restart" if rs > 1 else None)
+                cell.shade = _cell_fill(fills, bx0, by0, bx1, by1)
                 if mine:
                     ct, cb = min(s.top for s in mine), max(s.bottom for s in mine)
                     if abs((ct + cb) / 2 - (by0 + by1) / 2) < 3 and ct - by0 > 5:
@@ -612,13 +718,38 @@ def _grid_tables(conv, spans, rects, page):
                   {"top", "bottom", "left", "right", "insideH", "insideV"})
         t.pad, t.page_left = pad, fl
         t.row_h = [ys[j + 1] - ys[j] for j in range(nr)]
+        sec = conv.out.sec(page)
+        last_text = max((s.bottom for s in inside if s.y > ys[-2]), default=ys[-2])
+        if ys[-1] > sec.h - sec.margins[2] - 30 and ys[-1] - last_text < 30:
+            # the table's text runs to the page's end and goes on on the next page: its last row is
+            # only as tall as the page left room for, so it must not force a minimum height in Word
+            t.row_h[-1] = 0
+        # the rows' minimum heights must fit below the table's top: a frame drawn around the whole
+        # page would otherwise not fit by a hair and be pushed onto the next page
+        room = sec.h - sec.margins[2] - max(ys[0], sec.margins[0]) - 20.0
+        if sum(t.row_h) > room:
+            t.row_h[-1] = max(0.0, t.row_h[-1] - (sum(t.row_h) - room))
         t.gap_before = True
         t.border_color = color[0][0] if color else "000000"
         t.top, t.bottom, t.x0, t.x1 = ys[0], ys[-1], xs[0], xs[-1]
         t.page0 = t.page1 = page
         tables.append(t)
-        used |= {id(s) for s in inside}
+        # blank spans inside the grid belong to it too: left in the body they become empty
+        # paragraphs after the table, positioned somewhere inside it
+        used |= {id(s) for s in inside} | {id(s) for s in spans if not s.text.strip()
+                                           and xs[0] - 1 <= (s.x0 + s.x1) / 2 <= xs[-1] + 1
+                                           and ys[0] - 1 <= s.y - s.size * 0.3 <= ys[-1] + 1}
     return tables, used
+
+
+def _cell_fill(fills, x0, y0, x1, y1):
+    """Color of a filled area covering most of the cell box, if any (the last one painted wins)."""
+    area = (x1 - x0) * (y1 - y0)
+    color = None
+    for fx0, fy0, fx1, fy1, c, _ in fills:
+        if area > 0 and max(0.0, min(fx1, x1) - max(fx0, x0)) * max(0.0, min(fy1, y1) - max(fy0, y0)) > 0.6 * area:
+            color = c
+    return color
 
 
 class _PageHF:
@@ -699,6 +830,9 @@ def _sections(out, pcs, pages, tagged):
             mr = sec.w - _text_right(body, sec.w)
             mt = _percentile([s.top for s in body], 0.01)
             mb = sec.h - max(s.bottom for s in body) - 1.0
+            # every PDF page starts a new page, so the body may use the room down to the footer:
+            # a line that comes out a little taller in Word then cannot push a block over the page
+            mb = min(mb, sec.h - min(bands[i][1] for i in range(st, en + 1)) + 2.0)
             if not tagged:  # no tags: the drawn page content (pictures, ruled tables) defines the text area
                 imgs = [im for i in range(st, en + 1) for im in pcs[i].images if im.art is None]
                 wide = [r for i in range(st, en + 1) for r in pcs[i].rects
@@ -706,6 +840,7 @@ def _sections(out, pcs, pages, tagged):
                 if imgs:
                     mt = min(mt, min(im.y0 for im in imgs))
                 if wide:
+                    mt = min(mt, min(r[1] for r in wide))  # e.g. a table's top border above its text
                     ml = min(ml, _percentile([r[0] for r in wide], 0.1))
                     mr = min(mr, sec.w - _percentile([r[2] for r in wide], 0.9))
             sec.margins = tuple(max(18.0, min(v, 144.0)) for v in (mt, mr, mb, ml))

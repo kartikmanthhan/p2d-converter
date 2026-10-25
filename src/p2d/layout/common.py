@@ -14,13 +14,17 @@ def _fmt(span, underline=False, vert=None):
 
 
 def _lines(spans):
-    """Content-ordered spans -> visual lines (list of span lists)."""
+    """Content-ordered spans -> visual lines (list of span lists). A span is compared with the
+    line's main baseline (its largest span), so a raised 'th' or a footnote mark neither starts a
+    line of its own nor cuts the rest of the line off."""
     lines = []
     for s in spans:
         if lines:
             last = lines[-1][-1]
-            tol = max(2.0, 0.45 * min(s.size, last.size))
-            if s.page == last.page and abs(s.y - last.y) <= tol and s.x0 >= last.x0 - 2:
+            base = max(lines[-1], key=lambda t: t.size)
+            small = s.size < 0.85 * base.size  # superscript/subscript size
+            tol = 0.6 * base.size if small else max(2.0, 0.45 * min(s.size, base.size))
+            if s.page == last.page and abs(s.y - base.y) <= tol and s.x0 >= last.x0 - 2:
                 lines[-1].append(s)
                 continue
         lines.append([s])
@@ -217,7 +221,8 @@ def _side_by_side(a, b):
 
 
 def _inked(b):
-    return not isinstance(b, Para) or b.float or b.group or b.rule or any(r.kind in ("img", "group") for r in b.runs) \
+    return not isinstance(b, Para) or b.float or b.group or b.rule or b.frames \
+        or any(r.kind in ("img", "group") for r in b.runs) \
         or b.text().strip()
 
 
@@ -323,12 +328,14 @@ def _spacing(out):
                     b.before = max(0.0, min(b.top - prev.bottom, 72.0))
             else:
                 b.before = 0.0
-                # >~3 lines of the page left without visible content (empty spacer lines
-                # don't count): the source broke the page on purpose
+                # each PDF page starts a new page, so pages keep the PDF's content (a paragraph
+                # running across the boundary is one block and is not split) -- except after a page
+                # filled to its bottom: Word may need a line or two more there, and a forced break
+                # would leave those lines alone on a page of their own. (Empty spacer lines at the
+                # page's end don't count as content.)
                 ref = last_ink if last_ink is not None and last_ink.page1 == prev.page1 else prev
                 ps = out.sec(ref.page1)
-                content_bottom = ps.h - ps.margins[2]
-                if content_bottom - ref.bottom > 40:
+                if ps.h - ps.margins[2] - ref.bottom > 24:
                     b.page_break = True
                     b.before = max(0.0, min(b.top - out.sec(b.page0).margins[0], 72.0))
         prev = b

@@ -70,6 +70,31 @@ def _u16(b):
     return "".join(_PUA_FIX.get(c, c) for c in s)
 
 
+def truetype_names(data):
+    """(family, style) from an embedded TrueType/OpenType font's 'name' table, e.g.
+    ('Aptos Narrow', 'Bold'); None if there is none. Windows (UTF-16) names preferred."""
+    import struct
+    try:
+        n = struct.unpack(">H", data[4:6])[0]
+        tables = {data[12 + 16 * i:16 + 16 * i]: struct.unpack(">II", data[20 + 16 * i:28 + 16 * i])
+                  for i in range(n)}
+        off, length = tables[b"name"]
+        t = data[off:off + length]
+        count, strings = struct.unpack(">HH", t[2:6])
+        found = {}
+        for i in range(count):
+            pid, _, _, nid, ln, o = struct.unpack(">HHHHHH", t[6 + 12 * i:18 + 12 * i])
+            if nid in (1, 2, 16, 17) and pid in (0, 1, 3):
+                raw = t[strings + o:strings + o + ln]
+                text = raw.decode("utf-16-be", "replace") if pid in (0, 3) else raw.decode("latin-1")
+                if nid not in found or pid == 3:
+                    found[nid] = text.strip()
+    except (KeyError, struct.error, ValueError):
+        return None
+    family = found.get(16) or found.get(1)
+    return (family, found.get(17) or found.get(2) or "") if family else None
+
+
 def truetype_unicode(data):
     """glyph id -> unicode from an embedded TrueType font's 'cmap' table (formats 4 and 12)."""
     import struct
@@ -140,10 +165,24 @@ def tex_font(base):
     return family, bool(_TEX_BOLD.match(name))
 
 
+# fonts drawn to the exact widths of the Microsoft core fonts: naming the core font keeps the
+# PDF's line breaks and works on every machine with Word
+_METRIC_TWINS = {"Liberation Serif": "Times New Roman", "Liberation Sans": "Arial", "Liberation Mono": "Courier New",
+                 "Liberation Sans Narrow": "Arial Narrow", "Tinos": "Times New Roman", "Arimo": "Arial",
+                 "Cousine": "Courier New",
+                 # the PDF standard-14 fonts, which Windows only has under these names
+                 "Times": "Times New Roman", "Helvetica": "Arial", "Courier": "Courier New"}
+
+
 def clean_family(base):
     tex = tex_font(base)
     if tex:
         return tex[0]
+    family = _clean_family(base)
+    return _METRIC_TWINS.get(family, family)
+
+
+def _clean_family(base):
     name = re.sub(r"^[A-Z]{6}\+", "", base or "")
     name = re.split(r"[,\-]", name)[0]
     for _ in range(3):
@@ -153,6 +192,9 @@ def clean_family(base):
         name = name2
     name = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name)
     return name.strip() or "Calibri"
+
+
+_PLACEHOLDER = re.compile(r"(?i)(cidfont\+)?(f|t|tt|font)?_?\d*")
 
 
 class Font:
@@ -170,6 +212,13 @@ class Font:
         fd = doc.r(desc_font if desc_font is not None else fdict, "FontDescriptor", {}) or {}
         self.family = clean_family(self.basefont)
         lower = self.basefont.lower()
+        if _PLACEHOLDER.fullmatch(re.sub(r"^[A-Z]{6}\+", "", self.basefont)):
+            # a made-up name ('CIDFont+F2', 'F4'): the embedded font file still knows its real one
+            ff = doc.r(fd, "FontFile2") or doc.r(fd, "FontFile3")
+            names = truetype_names(doc.stream_data(ff)) if isinstance(ff, Stream) else None
+            if names:
+                self.family = clean_family(names[0].replace(" ", ""))
+                lower = (names[0] + " " + names[1]).lower()
         flags = doc.r(fd, "Flags", 0) or 0
         weight = doc.r(fd, "FontWeight", 400) or 400
         self.bold = (any(w in lower for w in ("bold", "black", "heavy", "semibold", "demi"))

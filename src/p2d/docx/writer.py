@@ -175,7 +175,34 @@ class _Part:
         return ('<w:p><w:pPr>%s<w:spacing w:before="%d" w:after="0" w:line="%d" w:lineRule="exact"/></w:pPr>%s</w:p>'
                 % ("<w:pageBreakBefore/>" if p.page_break else "", tw(p.before), tw(height), "".join(runs)))
 
+    def frames(self, p):
+        """Rectangles drawn around the page: outline shapes anchored to the page, behind the text,
+        in a 1pt paragraph that starts the page."""
+        wps = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+        runs = []
+        for i, (x0, y0, x1, y1, color, width) in enumerate(p.frames):
+            n = self.w.ids = self.w.ids + 1
+            cx, cy = max(int((x1 - x0) * 12700), 1), max(int((y1 - y0) * 12700), 1)
+            runs.append(
+                '<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" '
+                'relativeHeight="%d" behindDoc="1" locked="0" layoutInCell="1" allowOverlap="1">'
+                '<wp:simplePos x="0" y="0"/>'
+                '<wp:positionH relativeFrom="page"><wp:posOffset>%d</wp:posOffset></wp:positionH>'
+                '<wp:positionV relativeFrom="page"><wp:posOffset>%d</wp:posOffset></wp:positionV>'
+                '<wp:extent cx="%d" cy="%d"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>'
+                '<wp:docPr id="%d" name="Frame %d"/><wp:cNvGraphicFramePr/>'
+                '<a:graphic><a:graphicData uri="%s"><wps:wsp><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/>'
+                '<a:ext cx="%d" cy="%d"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/>'
+                '<a:ln w="%d"><a:solidFill><a:srgbClr val="%s"/></a:solidFill></a:ln></wps:spPr><wps:bodyPr/>'
+                '</wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>'
+                % (251658240 + i, int(x0 * 12700), int(y0 * 12700), cx, cy, n, n, wps, cx, cy,
+                   max(int(width * 12700), 3175), color or "000000"))
+        return ('<w:p><w:pPr>%s%s</w:pPr>%s</w:p>'
+                % ("<w:pageBreakBefore/>" if p.page_break else "", _EMPTY_PPR, "".join(runs)))
+
     def para(self, p):
+        if p.frames:
+            return self.frames(p)
         if p.spacer:
             return ('<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="%d" w:lineRule="exact"/>'
                     '<w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>' % max(tw(p.spacer), 20))
@@ -300,7 +327,11 @@ class _Part:
                 col += cell.span
             x.append("</w:tr>")
         x.append("</w:tbl>")
-        pre = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>' if t.page_break else ""
+        # a table cannot start a page itself: an empty paragraph does (pageBreakBefore, not a
+        # break character, so it never takes a line at the bottom of a full page) and its height
+        # keeps the table's distance from the top margin
+        pre = ('<w:p><w:pPr><w:pageBreakBefore/><w:spacing w:before="0" w:after="0" w:line="%d" w:lineRule="exact"/>'
+               '<w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>' % max(tw(t.before), 20)) if t.page_break else ""
         if t.gap_before and t.before > 1 and not t.page_break:
             pre += ('<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="%d" w:lineRule="exact"/>'
                     '<w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>' % max(tw(t.before), 20))
@@ -394,7 +425,10 @@ def _shape_xml(path, ox, oy, cx, cy):
 
 # fonts the converter names that Word rarely has: the font table tells Word what to fall back to
 _FONT_FALLBACK = {"Latin Modern Roman": ("Times New Roman", "roman"), "Latin Modern Sans": ("Arial", "swiss"),
-                  "Latin Modern Mono": ("Courier New", "modern")}
+                  "Latin Modern Mono": ("Courier New", "modern"),
+                  # Office 365's newer default fonts, missing from older Word and other editors
+                  "Aptos": ("Calibri", "swiss"), "Aptos Narrow": ("Arial Narrow", "swiss"),
+                  "Aptos Display": ("Calibri Light", "swiss")}
 
 
 def _font_entry(name):
