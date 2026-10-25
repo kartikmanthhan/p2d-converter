@@ -283,6 +283,8 @@ class Page:
         self.box = (min(box[0], box[2]), min(box[1], box[3]), max(box[0], box[2]), max(box[1], box[3]))
         self.width, self.height = self.box[2] - self.box[0], self.box[3] - self.box[1]
         self.rotate = int(g("Rotate", 0) or 0) % 360
+        if self.rotate in (90, 270):  # size of the page as displayed
+            self.width, self.height = self.height, self.width
 
     def contents(self):
         c = self.doc.resolve(self.dict.get("Contents"))

@@ -30,12 +30,14 @@ class Span:
 
 
 class ImagePlacement:
-    __slots__ = ("x0", "y0", "x1", "y1", "stream", "inline", "mcid", "art", "page", "clip", "seq")
+    __slots__ = ("x0", "y0", "x1", "y1", "stream", "inline", "mcid", "art", "page", "clip", "seq", "fill", "orient")
 
-    def __init__(self, *, x0, y0, x1, y1, stream, inline, mcid, art, page, clip, seq):
+    def __init__(self, *, x0, y0, x1, y1, stream, inline, mcid, art, page, clip, seq, fill=None, orient=(0, False)):
         self.x0, self.y0, self.x1, self.y1 = x0, y0, x1, y1
         self.stream, self.inline, self.mcid, self.art, self.page, self.clip, self.seq = \
             stream, inline, mcid, art, page, clip, seq
+        self.fill = fill  # fill color a stencil mask (ImageMask) is painted in
+        self.orient = orient  # (clockwise turn: 0, 90, 180 or 270; mirrored)
 
     ix0 = property(lambda self: self.x0)
     ix1 = property(lambda self: self.x1)

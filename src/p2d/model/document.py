@@ -29,6 +29,7 @@ class Para:
         self.fl = self.fw = None   # frame (page text area or table cell) left edge and width
         self.float = False   # image paragraph positioned absolutely on the page
         self.group = None    # (box, items): picture with shapes/text boxes drawn over it
+        self.pinned = None   # text-area height when the group is taller: drawn at its page position
         self.rule = None     # (color, thickness): a stand-alone horizontal line
         self.rtab = None     # right-aligned tab position: table of contents, or text set flush right
         self.rtab_leader = "dot"  # leader before the right tab (None: blank)

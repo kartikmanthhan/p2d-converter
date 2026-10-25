@@ -37,6 +37,16 @@ def _t(text):
     return escape(_BAD_XML.sub("", text))
 
 
+def _source_sides(crop, rot, flip):
+    """Crop (left, top, right, bottom) as seen on the page -> the same sides of the source image,
+    which is mirrored and then turned `rot` degrees clockwise to be drawn."""
+    k = rot // 90
+    sides = [crop[(j + k) % 4] for j in range(4)]
+    if flip:
+        sides[0], sides[2] = sides[2], sides[0]
+    return sides
+
+
 def tw(pt):
     return int(round(pt * 20))
 
@@ -97,37 +107,45 @@ class _Part:
         inner = "<w:tab/>".join('<w:t xml:space="preserve">%s</w:t>' % _t(p) for p in parts if True)
         return "<w:r>%s%s</w:r>" % (self.rpr(r.fmt), inner)
 
-    def image(self, ext, data, w_pt, h_pt, pos=None, crop=None, floating=False):
+    def image(self, ext, data, w_pt, h_pt, pos=None, crop=None, orient=(0, False), floating=False, yoff=0.0):
+        """w_pt x h_pt is the picture's footprint on the page; orient turns and mirrors it there."""
         name = self.w.media.get(data)
         if name is None:
             name = self.w.media[data] = "image%d.%s" % (len(self.w.media) + 1, ext)
         rid = self.rel("image", "media/" + name)
         self.w.ids += 1
         n = self.w.ids
-        cx, cy = int(w_pt * 12700), int(h_pt * 12700)
+        rot, flip = orient
+        bx, by = int(w_pt * 12700), int(h_pt * 12700)
+        cx, cy = (by, bx) if rot in (90, 270) else (bx, by)  # the picture's own size, before turning
+        dx, dy = (bx - cx) // 2, (by - cy) // 2   # turning happens about the centre
         src_rect = ""
         if crop:  # srcRect is in 1/1000ths of a percent of the source image
-            src_rect = '<a:srcRect l="%d" t="%d" r="%d" b="%d"/>' % tuple(int(v * 100000) for v in crop)
+            src_rect = '<a:srcRect l="%d" t="%d" r="%d" b="%d"/>' % tuple(int(v * 100000) for v in
+                                                                         _source_sides(crop, rot, flip))
         if floating and pos:
             head = ('<wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" '
                     'relativeHeight="%d" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">'
                     '<wp:simplePos x="0" y="0"/>'
                     '<wp:positionH relativeFrom="page"><wp:posOffset>%d</wp:posOffset></wp:positionH>'
-                    '<wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>'
+                    '<wp:positionV relativeFrom="paragraph"><wp:posOffset>%d</wp:posOffset></wp:positionV>'
                     '<wp:extent cx="%d" cy="%d"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>'
-                    % (251658240 + n, int(pos[0] * 12700), cx, cy))
+                    % (251658240 + n, int(pos[0] * 12700) + dx, int(yoff * 12700) + dy, cx, cy))
             tail = "</wp:anchor>"
         else:
-            head = '<wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="%d" cy="%d"/>' % (cx, cy)
+            head = ('<wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="%d" cy="%d"/>' % (cx, cy)
+                    + ('<wp:effectExtent l="%d" t="%d" r="%d" b="%d"/>' % ((max(dx, 0), max(dy, 0)) * 2)
+                       if dx > 0 or dy > 0 else ""))
             tail = "</wp:inline>"
+        xfrm = (' rot="%d"' % (rot * 60000) if rot else "") + (' flipH="1"' if flip else "")
         body = ('<wp:docPr id="%d" name="Picture %d"/>'
                 '<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr>'
                 '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
                 '<pic:pic><pic:nvPicPr><pic:cNvPr id="%d" name="%s"/><pic:cNvPicPr/></pic:nvPicPr>'
                 '<pic:blipFill><a:blip r:embed="%s"/>%s<a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
-                '<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="%d" cy="%d"/></a:xfrm>'
+                '<pic:spPr><a:xfrm%s><a:off x="0" y="0"/><a:ext cx="%d" cy="%d"/></a:xfrm>'
                 '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>'
-                '</a:graphicData></a:graphic>' % (n, n, n, name, rid, src_rect, cx, cy))
+                '</a:graphicData></a:graphic>' % (n, n, n, name, rid, src_rect, xfrm, cx, cy))
         return '<w:r><w:drawing>' + head + body + tail + '</w:drawing></w:r>'
 
     # -- blocks
@@ -152,12 +170,10 @@ class _Part:
         wps = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
         runs = []
         for order, (kind, x, y, w, h, z, data) in enumerate(sorted(items, key=lambda it: it[5])):
-            yoff = y - box[1]
+            yoff = y if p.pinned else y - box[1]
             if kind == "img":
-                ext, blob, crop = data
-                xml = self.image(ext, blob, w, h, (x, y), crop, floating=True)
-                xml = xml.replace('<wp:posOffset>0</wp:posOffset></wp:positionV>',
-                                  '<wp:posOffset>%d</wp:posOffset></wp:positionV>' % int(yoff * 12700), 1)
+                ext, blob, crop, orient = data
+                xml = self.image(ext, blob, w, h, (x, y), crop, orient, floating=True, yoff=yoff)
                 runs.append(xml.replace('relativeHeight="%d"' % (251658240 + self.w.ids),
                                         'relativeHeight="%d"' % (251658240 + order), 1))
             elif kind == "path":
@@ -172,8 +188,13 @@ class _Part:
                     '<wps:bodyPr rot="0" wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" anchor="t"><a:noAutofit/>'
                     '</wps:bodyPr></wps:wsp>' % (cx, cy, para))))
         height = max(box[3] - box[1], 1.0)
+        if p.pinned:  # fills the text area; the drawings are placed against the page
+            height = p.pinned - 1
+            runs = [r.replace('<wp:positionV relativeFrom="paragraph">', '<wp:positionV relativeFrom="page">')
+                    for r in runs]
         return ('<w:p><w:pPr>%s<w:spacing w:before="%d" w:after="0" w:line="%d" w:lineRule="exact"/></w:pPr>%s</w:p>'
-                % ("<w:pageBreakBefore/>" if p.page_break else "", tw(p.before), tw(height), "".join(runs)))
+                % ("<w:pageBreakBefore/>" if p.page_break else "", tw(0 if p.pinned else p.before), tw(height),
+                   "".join(runs)))
 
     def frames(self, p):
         """Rectangles drawn around the page: outline shapes anchored to the page, behind the text,

@@ -2,7 +2,7 @@
 import collections
 import re
 
-from ..model import Document, Fmt, Para, Run
+from ..model import Document, Fmt, Para, Run, image_data
 
 BULLET_CHARS = set("•▪▫■□●○◦❖➢✓✔∙·⁃-–—o➤►→♦◆*")
 
@@ -41,6 +41,7 @@ class Builder:
         self.pc = page_contents
         self._ul = {}
         self.regions = {}   # id(image placement) -> overlay region drawn on top of it
+        self.stacked = {}   # id(image placement) -> pictures drawn on top of it
 
     # -- underline detection: thin painted rule just below a span's baseline
     def _underlines(self, page):
@@ -126,10 +127,42 @@ class Builder:
                 p.align = None
         return p
 
+    def _stack_images(self, pc):
+        """Pictures drawn over most of an earlier one at least as large (the layers of a
+        mixed-raster scan, a logo on a photo) are taken out of pc.images and drawn with it.
+        A picture an opaque one is drawn right over is hidden and dropped."""
+        def opaque(im):
+            d = im.stream.dict
+            return not any(k in d for k in ("SMask", "Mask", "ImageMask", "IM"))
+
+        keep, base_of, hidden = [], {}, set()
+        for im in sorted(pc.images, key=lambda i: i.seq):
+            area = (im.x1 - im.x0) * (im.y1 - im.y0)
+            if opaque(im) and im.clip is None:
+                for b in keep:
+                    if im.x0 - 1 <= b.x0 and b.x1 <= im.x1 + 1 and im.y0 - 1 <= b.y0 and b.y1 <= im.y1 + 1:
+                        hidden.add(id(b))
+                        hidden.update(id(o) for o in self.stacked.pop(id(b), []))
+                keep = [b for b in keep if id(b) not in hidden]
+            for b in reversed(keep):
+                if b.art is not None or im.art is not None or (b.x1 - b.x0) * (b.y1 - b.y0) < 0.95 * area:
+                    continue
+                w = min(im.x1, b.x1) - max(im.x0, b.x0)
+                h = min(im.y1, b.y1) - max(im.y0, b.y0)
+                if w > 0 and h > 0 and w * h >= 0.9 * area:
+                    root = base_of.get(id(b), b)
+                    base_of[id(im)] = root
+                    self.stacked.setdefault(id(root), []).append(im)
+                    break
+            else:
+                keep.append(im)
+        pc.images = [im for im in pc.images if id(im) not in base_of and id(im) not in hidden]
+
     def _claim_overlays(self, pc):
         """Vector shapes and text drawn over a picture (callouts, arrows, highlight boxes)
         belong to the picture, not the text flow. Returns ids of claimed spans."""
         claimed = set()
+        self._stack_images(pc)
         for im in pc.images:
             if im.art is not None or (im.x1 - im.x0) * (im.y1 - im.y0) < 900:
                 continue
@@ -157,7 +190,7 @@ class Builder:
                 box = [min(box[0], p.x0), min(box[1], p.y0), max(box[2], p.x1), max(box[3], p.y1)]
             texts = [sp for sp in pc.spans if sp.art is None and sp.text.strip() and id(sp) not in claimed
                      and box[0] <= (sp.ix0 + sp.ix1) / 2 <= box[2] and box[1] <= sp.y - sp.size * 0.3 <= box[3]]
-            if not paths and not texts:
+            if not paths and not texts and id(im) not in self.stacked:
                 continue
             for sp in texts:
                 claimed.add(id(sp))
@@ -171,12 +204,20 @@ class Builder:
         items = []
         if im is None:  # vector-only figure
             return self._group_para(box, items, paths, texts, region[3])
-        vx0, vy0 = max(im.x0, (im.clip or (-1e9,) * 4)[0]), max(im.y0, (im.clip or (-1e9,) * 4)[1])
-        vx1, vy1 = min(im.x1, (im.clip or (1e9,) * 4)[2]), min(im.y1, (im.clip or (1e9,) * 4)[3])
-        fw, fh = im.x1 - im.x0, im.y1 - im.y0
-        crop = ((vx0 - im.x0) / fw, (vy0 - im.y0) / fh, (im.x1 - vx1) / fw, (im.y1 - vy1) / fh)
-        items.append(("img", vx0, vy0, vx1 - vx0, vy1 - vy0, 0,
-                      (res[0], res[1], crop if max(crop) > 0.005 else None)))
+        layers = [(im, res, 0)] if res else []
+        for ov in self.stacked.get(id(im), []):
+            ov_res = image_data(self.pdf, ov.stream, ov.inline, ov.fill)
+            if ov_res:
+                layers.append((ov, ov_res, ov.seq))
+        for pic, data, z in layers:
+            vx0, vy0 = max(pic.x0, (pic.clip or (-1e9,) * 4)[0]), max(pic.y0, (pic.clip or (-1e9,) * 4)[1])
+            vx1, vy1 = min(pic.x1, (pic.clip or (1e9,) * 4)[2]), min(pic.y1, (pic.clip or (1e9,) * 4)[3])
+            if vx1 - vx0 < 1 or vy1 - vy0 < 1:
+                continue
+            fw, fh = pic.x1 - pic.x0, pic.y1 - pic.y0
+            crop = ((vx0 - pic.x0) / fw, (vy0 - pic.y0) / fh, (pic.x1 - vx1) / fw, (pic.y1 - vy1) / fh)
+            items.append(("img", vx0, vy0, vx1 - vx0, vy1 - vy0, z,
+                          (data[0], data[1], crop if max(crop) > 0.005 else None, pic.orient)))
         return self._group_para(box, items, paths, texts, im.page)
 
     def _group_para(self, box, items, paths, texts, page):
@@ -205,6 +246,10 @@ class Builder:
                           100000 + max(t.seq for t in ln), runs))
         p = Para([Run(kind="group")])
         p.group = (box, items)
+        sec = self.out.sec(page)
+        body = sec.h - sec.margins[0] - sec.margins[2]
+        if box[3] - box[1] > body:  # a full-page scan: placed on the page as drawn, not in the text area
+            p.pinned = body
         p.top, p.bottom = box[1], box[3]
         p.x0, p.x1 = box[0], box[2]
         p.page0 = p.page1 = page

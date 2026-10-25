@@ -97,6 +97,8 @@ identical in both lives once in `layout/common.py` and `layout/headers.py`.
 | Tables, merged cells, borders as drawn in the PDF, cell shading | ✓ | ✓ (drawn grids) |
 | Bullet and numbered lists | ✓ | bullets |
 | Images (cropped, positioned, floating logos) | ✓ | ✓ |
+| Image transparency, turned/mirrored images, CCITT fax scans | ✓ | ✓ |
+| Layered scans (text, stamps and signatures in separate layers) | ✓ | ✓ |
 | Callouts and shapes drawn over images | ✓ | ✓ |
 | Headers and footers with live page numbers | ✓ | ✓ |
 | Sections (page size, orientation, numbering restarts) | ✓ | ✓ |
@@ -155,7 +157,10 @@ Bump `__version__` in `src/p2d/__init__.py`, then push a matching tag (`v0.1.0`)
 
 - **Encrypted PDFs** are not supported; the converter stops with a clear message.
 - **Scanned PDFs** (page images without text) need OCR, which is not included.
-- **JPEG 2000, JBIG2 and CCITT fax images** are skipped.
+- **JPEG 2000 and JBIG2 images** are skipped. A JPEG keeps no transparency (its soft mask is
+  ignored), and pictures drawn at an angle other than a quarter turn are placed upright.
+- **Text drawn sideways** on an unrotated page (a landscape table printed onto a portrait page)
+  is not turned back; pages turned with `/Rotate` are converted as displayed.
 - **Untagged PDFs:** tables without drawn lines (columns only by alignment) become text
   aligned with tab stops rather than Word tables.
 - **LaTeX documents:** words hyphenated at a line end keep their hyphen once the lines are

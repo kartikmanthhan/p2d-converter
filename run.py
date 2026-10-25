@@ -11,7 +11,7 @@ import difflib
 import sys
 from pathlib import Path
 
-INPUT_PDF = "~/desktop/PUR2222223.pdf"
+INPUT_PDF = "~/downloads/CDH2516P27.pdf"
 OUTPUT_DOCX = ""
 
 here = Path(__file__).resolve().parent

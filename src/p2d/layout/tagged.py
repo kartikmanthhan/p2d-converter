@@ -325,8 +325,8 @@ class TaggedConverter(TablesMixin, Builder):
         fl, fr = frame or self.out.frame(imgs[0].page)
         if any(id(im) in self.regions for im in imgs):
             for im in imgs:
-                res = image_data(self.pdf, im.stream, im.inline)
-                if res and id(im) in self.regions:
+                res = image_data(self.pdf, im.stream, im.inline, im.fill)
+                if id(im) in self.regions:  # the overlays stay even when the picture itself shows nothing
                     out.append(self.group(im, res, self.regions[id(im)], frame))
                 elif res:
                     self.images([im], out, frame)
@@ -340,7 +340,7 @@ class TaggedConverter(TablesMixin, Builder):
                 vx1, vy1 = min(vx1, im.clip[2]), min(vy1, im.clip[3])
             if vx1 - vx0 < 1 or vy1 - vy0 < 1:
                 continue
-            res = image_data(self.pdf, im.stream, im.inline)
+            res = image_data(self.pdf, im.stream, im.inline, im.fill)
             if not res:
                 continue
             fw, fh = im.x1 - im.x0, im.y1 - im.y0
@@ -348,8 +348,12 @@ class TaggedConverter(TablesMixin, Builder):
             w, h = vx1 - vx0, vy1 - vy0
             if w > fr - fl:
                 h, w = h * (fr - fl) / w, fr - fl
+            sec = self.out.sec(im.page)
+            tall = sec.h - sec.margins[0] - sec.margins[2] - 2  # never taller than the text area
+            if h > tall:
+                w, h = w * tall / h, tall
             runs.append(Run(kind="img", extra=(res[0], res[1], w, h, (vx0, vy0),
-                                                crop if max(crop) > 0.005 else None)))
+                                                crop if max(crop) > 0.005 else None, im.orient)))
         if not runs:
             return
         p = Para(runs)

@@ -3,8 +3,11 @@
 Produces, per page, positioned text spans (tagged with their MCID / artifact type),
 image placements and painted rectangles/lines, all in top-left-origin points.
 
-ponytail: /Rotate is ignored (Word/most office exports are unrotated); shading,
-patterns and clipping are not modelled -- only what's needed for DOCX output."""
+/Rotate is applied: coordinates are those of the page as displayed.
+
+ponytail: shading, patterns and clipping are not modelled -- only what's needed for DOCX output."""
+import math
+
 from ..pdf import Lexer, Name, Op, Stream
 from .fonts import Font
 from .items import ImagePlacement, PageContent, PathItem, Span
@@ -76,8 +79,13 @@ class Interpreter:
         out = PageContent(page)
         self.page_index = page_index
         self.seq = 0
-        self.box = page.box
-        self._run(page.contents(), page.resources, IDENT, out, [], depth=0)
+        # /Rotate turns the page clockwise for display: map user space onto the upright page
+        x0, y0, x1, y1 = page.box
+        base = {90: (0.0, -1.0, 1.0, 0.0, -y0, x1), 180: (-1.0, 0.0, 0.0, -1.0, x1, y1),
+                270: (0.0, 1.0, -1.0, 0.0, y1, -x0)}.get(page.rotate)
+        self.box = (0.0, 0.0, page.width, page.height) if base else page.box
+        base = base or IDENT
+        self._run(page.contents(), page.resources, base, out, [], depth=0)
         out.spans = _drop_overprints(out.spans)
         for a in self.doc.r(page.dict, "Annots", []) or []:
             a = self.doc.resolve(a)
@@ -88,7 +96,7 @@ class Interpreter:
             rect = self.doc.r(a, "Rect")
             if isinstance(uri, bytes) and isinstance(rect, list) and len(rect) == 4:
                 x0, y0, x1, y1 = (float(self.doc.resolve(v) or 0) for v in rect)
-                (ax, ay), (bx, by) = self._page_pt(x0, y0), self._page_pt(x1, y1)
+                (ax, ay), (bx, by) = self._page_pt(*apply(base, x0, y0)), self._page_pt(*apply(base, x1, y1))
                 out.links.append((min(ax, bx), min(ay, by), max(ax, bx), max(ay, by),
                                   uri.decode("utf-8", "replace").strip()))
         return out
@@ -403,21 +411,34 @@ class Interpreter:
         xs, ys = [p[0] for p in pts], [p[1] for p in pts]
         return min(xs), min(ys), max(xs), max(ys)
 
+    def _orient(self, gs):
+        """How the picture is turned on the page: (clockwise quarter turns in degrees, mirrored).
+        A picture drawn at any other angle is reported upright."""
+        (ox, oy), (rx, ry), (ux, uy) = [self._page_pt(*apply(gs.ctm, x, y)) for x, y in ((0, 0), (1, 0), (0, 1))]
+        rx, ry, ux, uy = rx - ox, ry - oy, ux - ox, uy - oy
+        flip = rx * uy - ry * ux > 0  # upright: x axis right, y axis up (page y grows down)
+        if flip:
+            rx, ry = -rx, -ry
+        angle = math.degrees(math.atan2(ry, rx)) % 360
+        rot = round(angle / 90) % 4 * 90
+        if abs((angle - rot + 180) % 360 - 180) > 1:
+            return 0, False
+        return rot, flip
+
     def _do(self, name, res, gs, out, mc_stack, depth):
         xo = self.doc.r(self.doc.r(res, "XObject", {}), name)
         if not isinstance(xo, Stream):
             return
         st = xo.get("Subtype")
         if st == "Image":
-            if xo.get("ImageMask"):
-                return
             x0, y0, x1, y1 = self._place(gs)
             if x1 - x0 < 2 or y1 - y0 < 2:
                 return
             mcid, art = self._cur_mc(mc_stack)
             out.images.append(ImagePlacement(x0=x0, y0=y0, x1=x1, y1=y1, stream=xo, inline=False,
                                              mcid=mcid, art=art, page=self.page_index, clip=gs.clip,
-                                             seq=self._next()))
+                                             seq=self._next(), fill=gs.fill if xo.get("ImageMask") else None,
+                                             orient=self._orient(gs)))
         elif st == "Form" and depth < 8:
             m = self.doc.r(xo, "Matrix", list(IDENT)) or list(IDENT)
             sub_res = self.doc.r(xo, "Resources") or res
@@ -444,10 +465,9 @@ class Interpreter:
                 break
             e += 2
         lx.pos = e + 2
-        if d.get("IM") or d.get("ImageMask"):
-            return
         x0, y0, x1, y1 = self._place(gs)
         mcid, art = self._cur_mc(mc_stack)
         out.images.append(ImagePlacement(x0=x0, y0=y0, x1=x1, y1=y1, stream=Stream(d, data[start:e].rstrip()),
                                          inline=True, mcid=mcid, art=art, page=self.page_index, clip=gs.clip,
-                                         seq=self._next()))
+                                         seq=self._next(), fill=gs.fill if d.get("IM") or d.get("ImageMask") else None,
+                                         orient=self._orient(gs)))
