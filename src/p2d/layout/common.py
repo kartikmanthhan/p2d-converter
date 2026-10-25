@@ -19,6 +19,15 @@ def _lines(spans):
     line of its own nor cuts the rest of the line off."""
     lines = []
     for s in spans:
+        if lines and (s.angle or lines[-1][-1].angle):
+            # sideways text never joins a horizontal line; its pieces join along their column
+            last = lines[-1][-1]
+            if s.angle == last.angle and s.page == last.page and abs(s.x0 - last.x0) < 0.5 * s.size \
+                    and s.box[1] - last.box[3] < s.size and last.box[1] - s.box[3] < s.size:
+                lines[-1].append(s)
+            else:
+                lines.append([s])
+            continue
         if lines:
             last = lines[-1][-1]
             base = max(lines[-1], key=lambda t: t.size)
@@ -91,7 +100,11 @@ class Builder:
                     elif s.y > base_y + 0.1 * base_size:
                         vert = "subscript"
                 fmt = _fmt(s, self._is_underlined(s), vert)._replace(link=self._link(s))
-                if prev_s is not None:
+                if prev_s is not None and s.angle:   # next piece down/up the same sideways line
+                    gap = s.box[1] - prev_s.box[3] if s.angle == 90 else prev_s.box[1] - s.box[3]
+                    if gap > 0.2 * s.size and not prev_s.text[-1:].isspace() and not s.text[:1].isspace():
+                        add(" ", fmt)
+                elif prev_s is not None:
                     gap = s.x0 - prev_s.x1
                     sw = max(prev_s.space_w, 1.0)
                     if not prev_s.text[-1:].isspace() and not s.text[:1].isspace():
@@ -121,6 +134,10 @@ class Builder:
             runs = lruns + [Run(kind="tab")] + runs
         p = Para(runs, style)
         self._geometry(p, all_spans, frame, body_x=(spans[0].x0 if label and spans else None))
+        ink = [s for s in all_spans if s.text.strip()]
+        if ink and all(s.angle == ink[0].angle for s in ink) and ink[0].angle in (90, 270):
+            p.vert = "tbRl" if ink[0].angle == 90 else "btLr"
+            p.vbox = tuple(f(s.box[k] for s in ink) for k, f in enumerate((min, min, max, max)))
         if leader:  # table-of-contents line: right tab with dot leader at the right margin
             p.rtab = p.fw
             if p.align == "both":

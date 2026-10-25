@@ -23,7 +23,7 @@ from .common import (
 )
 from .headers import _PAGE_NO, _split_numbers, fill_headers
 from .roles import INLINE_TAGS, PARA_TAGS, STANDARD
-from .tagged_tables import TablesMixin
+from .tagged_tables import TablesMixin, _drop_inner_blanks, _join_split_tables
 
 
 class TaggedConverter(TablesMixin, Builder):
@@ -169,7 +169,7 @@ class TaggedConverter(TablesMixin, Builder):
             if isinstance(el, dict):
                 self.block(el, blocks, 0, None, 0)
         vf = [self.group(None, None, v, None) for v in self.vfigs]
-        return _reading_order(blocks + vf + self._rules(blocks), side_tables=True)
+        return _drop_inner_blanks(_join_split_tables(_reading_order(blocks + vf + self._rules(blocks), side_tables=True)))
 
     # -- block-level walk
     def block(self, el, out, page, frame, depth):
@@ -216,6 +216,24 @@ class TaggedConverter(TablesMixin, Builder):
     def emit_items(self, items, out, frame, style, label=None):
         spans = [i for i in items if hasattr(i, "text")]
         imgs = [i for i in items if not hasattr(i, "text")]
+        groups = _blank_line_groups(spans, imgs) if not label else [spans]
+        if len(groups) == 1 and not imgs:
+            spans = groups[0]   # blank lines before/after the text print nothing and must not place it
+        if len(groups) > 1 or (imgs and groups and sum(map(len, groups)) < len(spans)):
+            # one tagged paragraph made of lines set apart by blank lines (Word: line breaks), with
+            # pictures between them (a signature block): one paragraph per group, pictures in place
+            entries =[((g[0].page, min(s.top for s in g)), "p", g) for g in groups] + \
+                [((im.page, im.y0), "i", im) for im in imgs]
+            p = None
+            for _, kind, obj in sorted(entries, key=lambda e: e[0]):
+                if kind == "i":
+                    self.images([obj], out, frame)
+                    continue
+                q = self.para_from_spans(obj, style, frame)
+                if q and (q.text().strip() or style == "Normal"):
+                    out.append(q)
+                    p = p or q
+            return p
         p = self.para_from_spans(spans, style, frame, label) if spans or label else None
         if p and (p.text().strip() or style == "Normal"):
             out.append(p)
@@ -416,6 +434,10 @@ class TaggedConverter(TablesMixin, Builder):
                     items = self.content({"K": [kk], "Pg": li.get("Pg")}, lpage)
                     self.emit_items(items, blocks, frame, "Normal")
             first = next((b for b in blocks if isinstance(b, Para) and b.runs and b.runs[0].kind != "img"), None)
+            if first is not None and frame and label and first.x0 is not None and label[0].x0 < frame[1] < first.x0:
+                # Word files a table row as one list item: the label ("i.") in the first cell, its body
+                # in a later cell. The label stays in its cell; the body is moved to its own cell later
+                first = None
             if first is None:
                 if label:
                     p = self.para_from_spans([], "Normal", frame, label)
@@ -756,3 +778,24 @@ def _hf_blocks(conv, x, z, page, npages, sec_len):
     while blocks and not _inked(blocks[0]):
         blocks.pop(0)
     return blocks
+
+
+def _blank_line_groups(spans, imgs=()):
+    """A paragraph's spans -> groups of lines: a new group starts at a blank line (a gap of a line
+    or more, or a line of nothing but spaces) or where a picture sits between two lines."""
+    lines = _lines(spans)
+    if len(lines) < 2:
+        return [spans]
+    groups, blank, prev = [[]], False, None
+    for ln in lines:
+        if not any(s.text.strip() for s in ln):   # a typed blank line: only marks the break (its
+            blank = blank or prev is not None      # height then shows as space before the next group)
+            continue
+        if prev is not None and ln[0].page == prev[0].page:   # a page break is no gap
+            bottom, top = max(s.bottom for s in prev), min(s.top for s in ln)
+            between = any(im.page == ln[0].page and im.y0 >= bottom - 2 and im.y1 <= top + 2 for im in imgs)
+            if blank or top - bottom > max(s.size for s in ln) or between:
+                groups.append([])
+        groups[-1] += ln
+        prev, blank = ln, False
+    return [g for g in groups if g]

@@ -86,7 +86,14 @@ class Interpreter:
         self.box = (0.0, 0.0, page.width, page.height) if base else page.box
         base = base or IDENT
         self._run(page.contents(), page.resources, base, out, [], depth=0)
-        out.spans = _drop_overprints(out.spans)
+        # text placed wholly off the page is invisible (some generators leave the previous page's
+        # content there) and would turn into stray paragraphs -- unless it carries on a line that
+        # starts on the page (a long value running past the edge: its full text is kept)
+        W, H = self.box[2] - self.box[0], self.box[3] - self.box[1]
+        spans = _drop_overprints(out.spans)
+        on = lambda s: s.x1 > 0 and s.x0 < W and -s.size < s.y < H + s.size
+        lines = {round(s.y) for s in spans if on(s)}
+        out.spans = [s for s in spans if on(s) or (round(s.y) in lines and -s.size < s.y < H + s.size and s.x1 > 0)]
         for a in self.doc.r(page.dict, "Annots", []) or []:
             a = self.doc.resolve(a)
             if not isinstance(a, dict) or self.doc.r(a, "Subtype") != "Link":
@@ -183,9 +190,24 @@ class Interpreter:
                 px0, py = self._page_pt(min(x_start, x_end), y_start)
                 px1, _ = self._page_pt(max(x_start, x_end), y_start)
                 mcid, art = cur_mc()
+                angle, box = 0, None
+                if not upright:   # which way the baseline runs on the page (page y grows down)
+                    (sx, sy), (ex, ey), (ux, uy) = (self._page_pt(*apply(trm0, *pt)) for pt in ((0, 0), (1, 0), (0, 1)))
+                    a = math.degrees(math.atan2(ey - sy, ex - sx)) % 360
+                    q = round(a / 90) % 4 * 90
+                    if q in (90, 270) and abs((a - q + 180) % 360 - 180) < 5:
+                        angle = q
+                        ux, uy = ux - sx, uy - sy   # one em "up" from the baseline
+                        (tx, ty) = self._page_pt(*apply(trm1, 0, 0))
+                        xs = [sx + 0.8 * ux, sx - 0.25 * ux, tx + 0.8 * ux, tx - 0.25 * ux]
+                        ys = [sy + 0.8 * uy, sy - 0.25 * uy, ty + 0.8 * uy, ty - 0.25 * uy]
+                        box = (min(xs), min(ys), max(xs), max(ys))
+                        # as a line: its column across, its middle as the baseline position
+                        px0, px1, py = box[0], box[2], (box[1] + box[3]) / 2 + 0.3 * vscale
                 out.spans.append(Span(text=s, x0=px0, x1=px1, y=py, size=round(vscale, 2), font=f,
                                       color=gs.fill, mcid=mcid, art=art, page=self.page_index,
-                                      space_w=space_w * (vscale / fs if fs else 1), seq=self._next()))
+                                      space_w=space_w * (vscale / fs if fs else 1), seq=self._next(),
+                                      angle=angle, box=box))
 
             for it in items:
                 if isinstance(it, (int, float)):
@@ -412,8 +434,8 @@ class Interpreter:
         return min(xs), min(ys), max(xs), max(ys)
 
     def _orient(self, gs):
-        """How the picture is turned on the page: (clockwise quarter turns in degrees, mirrored).
-        A picture drawn at any other angle is reported upright."""
+        """How the picture is turned on the page: (clockwise turn in degrees, mirrored), plus the
+        picture's own (width, height) in points when the turn is not a quarter turn."""
         (ox, oy), (rx, ry), (ux, uy) = [self._page_pt(*apply(gs.ctm, x, y)) for x, y in ((0, 0), (1, 0), (0, 1))]
         rx, ry, ux, uy = rx - ox, ry - oy, ux - ox, uy - oy
         flip = rx * uy - ry * ux > 0  # upright: x axis right, y axis up (page y grows down)
@@ -421,8 +443,8 @@ class Interpreter:
             rx, ry = -rx, -ry
         angle = math.degrees(math.atan2(ry, rx)) % 360
         rot = round(angle / 90) % 4 * 90
-        if abs((angle - rot + 180) % 360 - 180) > 1:
-            return 0, False
+        if abs((angle - rot + 180) % 360 - 180) > 0.5:
+            return round(angle, 2), flip, math.hypot(rx, ry), math.hypot(ux, uy)
         return rot, flip
 
     def _do(self, name, res, gs, out, mc_stack, depth):

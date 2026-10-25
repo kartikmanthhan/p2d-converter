@@ -31,6 +31,7 @@ class UntaggedConverter(Builder):
         body_size = self.out.normal.size
         bands = getattr(self.out, "hf_bands", None)
         page_rules = _page_rules(self.pc)
+        lists = []   # numbered lists still open: dicts of fmt, text, x, next value, numId
         for pi, pc in enumerate(self.pc):
             claimed = self._claim_overlays(pc)
             items = [s for s in pc.spans if s.art is None and s.text and id(s) not in claimed]
@@ -39,14 +40,20 @@ class UntaggedConverter(Builder):
             frames, rects = _page_frames(rects, items, pc)
             tables, used = _grid_tables(self, items, [r for r in rects if r[1] >= hb - 1 and r[3] <= ft + 1], pi)
             items = [s for s in items if id(s) not in used]
+            # sideways text outside the drawn tables: each sideways line is a block of its own
+            sideways = [p for p in (self.para_from_spans(ln) for ln in _lines([s for s in items if s.angle])) if p]
+            items = [s for s in items if not s.angle]
             lines = _lines(items)
             imgs = sorted((i for i in pc.images if i.art is None), key=lambda i: i.y0)
             rules = [r for r in (_rule_from_line(self, ln, pi) for ln in lines) if r]
             lines = [ln for ln in lines if not _rule_from_line(self, ln, pi)]
             drawn = _drawn_rules(self, pc, pi, tables, items, hb, ft, page_rules, rects)
             paras = _paragraphs(lines, imgs, drawn, _column_rights(lines))
+            aligned, paras = _aligned_tables(self, paras, pi)
+            tables += aligned
             entries = [(p[0][0].y, "p", p) for p in paras] + [(i.y0, "i", i) for i in imgs] + \
-                [(t.top, "t", t) for t in tables] + [(r.top, "t", r) for r in rules + drawn]
+                [(t.top, "t", t) for t in tables] + [(r.top, "t", r) for r in rules + drawn] + \
+                [(p.vbox[1] if p.vbox else p.top, "t", p) for p in sideways]
             if frames:  # drawn behind the page by a 1pt paragraph that starts the page
                 fp = Para([])
                 fp.frames = frames
@@ -73,23 +80,37 @@ class UntaggedConverter(Builder):
                 if size >= body_size * 1.15 and len(text) < 120:
                     style = "Heading1" if size >= body_size * 1.5 else "Heading2"
                 bullet = _bullet(spans) if len(text) > 2 else None
-                if bullet:
+                bullet_x = next((s.ix0 for s in spans if s.text.strip()), spans[0].x0)
+                number = None if bullet else _number_label(text, lists, bullet_x)
+                if bullet or number:
                     first = next(s for s in spans if s.text.strip())
-                    bullet_x = first.ix0
-                    first.text = first.text.lstrip()[1:].lstrip()
+                    if bullet:
+                        first.text = first.text.lstrip()[1:].lstrip()
+                    else:
+                        _cut_text(spans, number[0])
                     spans = [s for s in spans if s.text] or spans
                 p = self.para_from_spans(spans, style)
                 if p:
-                    if bullet:
-                        p.num = (self.out.bullets.setdefault(bullet, len(self.out.bullets) + 1), 0)
-                        if p.align == "center":  # a list item is never centered: keep it at its indent
-                            p.align, p.left, p.first = None, max(0.0, p.x0 - p.fl), 0.0
-                        # Word draws the bullet at left - hanging and the text at left: hang back to the glyph
-                        hang = p.fl + p.left - bullet_x
-                        if hang > 1 and p.first >= -1:
-                            p.first = -hang
+                    if bullet or number:
+                        p.num = (self.out.bullets.setdefault(bullet, len(self.out.bullets) + 1) if bullet
+                                 else self._list_id(lists, number, bullet_x), 0)
+                        _list_indent(p, bullet_x)
                     blocks.append(p)
         return blocks
+
+    def _list_id(self, lists, number, x):
+        """Word numbering for a numbered paragraph: the open list it continues (same style and
+        indent, next value), or a new list starting at its value."""
+        _, fmt, value, text = number
+        for lst in lists:
+            if lst["fmt"] == fmt and lst["text"] == text and abs(lst["x"] - x) < 8 and lst["next"] == value:
+                lst["next"] += 1
+                return lst["id"]
+        key = ("num", fmt, text, value, len(self.out.bullets))   # one definition per list: it restarts
+        num_id = self.out.bullets[key] = len(self.out.bullets) + 1
+        lists[:] = [lst for lst in lists if not (lst["fmt"] == fmt and lst["text"] == text and abs(lst["x"] - x) < 8)]
+        lists.append(dict(fmt=fmt, text=text, x=x, next=value + 1, id=num_id))
+        return num_id
 
     def images(self, imgs, out, frame):
         fl, fr = frame or self.out.frame(imgs[0].page)
@@ -184,7 +205,7 @@ class UntaggedConverter(Builder):
         center = (fl + fr) / 2
         # centered = indented on both sides; a near-full-width line is only a little off center
         if all(abs(m - center) < max(6, width * 0.02) for m in mids) and min(lefts_ink) - fl > 15 \
-                and fr - max(rights) > 15:
+                and fr - max(rights) > 15 and not tab_xs:   # columns 'Name <-> Page No:' are not a centred title
             p.align, p.left, p.first, p.tabs = "center", 0.0, 0.0, []
         elif len(lines) == 1 and abs(rights[0] - fr) < 12 and lefts_ink[0] - fl > width * 0.3:
             p.align, p.left, p.first = "right", 0.0, 0.0
@@ -282,7 +303,7 @@ def _repeated_hf(pcs, pages):
         items = []
         for ln in _lines(sorted((s for s in pc.spans if s.text.strip() and s.art is None),
                                 key=lambda s: (round(s.y), s.x0))):
-            items.append((("t", re.sub(r"\d+", "#", re.sub(r"\s+", " ", "".join(s.text for s in ln))).strip(),
+            items.append((("t", re.sub(r"\d+", "#", re.sub(r"\s+", "", "".join(s.text for s in ln))),   # spacing varies
                            _vpos(ln[0].y, pg.height)), ln))
         for im in pc.images:
             items.append((("i", round(im.x0 / 3), _vpos(im.y0, pg.height), round((im.x1 - im.x0) / 3),
@@ -292,11 +313,13 @@ def _repeated_hf(pcs, pages):
             cnt[k] += 1
     top = lambda o: o.top if hasattr(o, "text") else o.y0
     bot = lambda o: o.bottom if hasattr(o, "text") else o.y1
+    # the same line a point higher on one page can fall into the next 3pt position bucket
+    seen = lambda k: sum(cnt[k[:2] + (k[2] + d,) + k[3:]] for d in (-1, 0, 1))
     bands = []
     for pi, items in enumerate(keyed):
         H = pages[pi].height
-        rep = [(k, objs) for k, objs in items if n > 1 and cnt[k] >= need]
-        body = [o for k, objs in items if not (n > 1 and cnt[k] >= need) for o in objs]
+        rep = [(k, objs) for k, objs in items if n > 1 and seen(k) >= need]
+        body = [o for k, objs in items if not (n > 1 and seen(k) >= need) for o in objs]
         btop = min((top(o) for o in body), default=H / 2)
         bbot = max((bot(o) for o in body), default=H / 2)
         hb, ft = 0.0, H
@@ -568,6 +591,176 @@ def _bullet(spans):
     return c
 
 
+_NUMBER = re.compile(r"^(\()?([0-9]{1,3}|[a-zA-Z]|[ivxlcdm]{2,6}|[IVXLCDM]{2,6})([.)])\s+(?=\S)")
+_ROMAN = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
+
+
+def _roman(s):
+    """Value of a lowercase roman numeral, or None if it is not one written the usual way."""
+    if not s or any(c not in _ROMAN for c in s):
+        return None
+    vals = [_ROMAN[c] for c in s]
+    n = sum(-v if i + 1 < len(vals) and v < vals[i + 1] else v for i, v in enumerate(vals))
+    out, rest = "", n   # re-encode: only the canonical spelling counts ("iiii" or "vx" do not)
+    for sym, v in (("m", 1000), ("cm", 900), ("d", 500), ("cd", 400), ("c", 100), ("xc", 90), ("l", 50),
+                   ("xl", 40), ("x", 10), ("ix", 9), ("v", 5), ("iv", 4), ("i", 1)):
+        while rest >= v:
+            out, rest = out + sym, rest - v
+    return n if out == s and n > 0 else None
+
+
+def _number_label(text, lists, x):
+    """A numbered-list label opening a paragraph ('1.', '2)', '(3)', 'a.', '(b)', 'iv.', 'A)') ->
+    (characters to cut, Word number format, value, level text), or None. A lone i, v or x is a
+    roman numeral when it starts a list ('i') or carries on an open roman list, else a letter."""
+    m = _NUMBER.match(text)
+    if not m or (m.group(1) and m.group(3) != ")"):
+        return None
+    tok, close = m.group(2), m.group(3)
+    level = ("(%1)" if m.group(1) else "%1" + close)
+    low = tok.lower()
+    if tok.isdigit():
+        fmt, value = "decimal", int(tok)
+    else:
+        upper = tok.isupper()
+        roman = _roman(low)
+        if len(tok) == 1:
+            want = "upperRoman" if upper else "lowerRoman"
+            open_roman = any(lst["fmt"] == want and lst["text"] == level and abs(lst["x"] - x) < 8
+                             and lst["next"] == roman for lst in lists) if roman else False
+            open_letter = any(lst["fmt"] == ("upperLetter" if upper else "lowerLetter") and lst["text"] == level
+                              and abs(lst["x"] - x) < 8 and lst["next"] == ord(low) - 96 for lst in lists)
+            if roman and (open_roman or (low == "i" and not open_letter)):
+                fmt, value = want, roman
+            else:
+                fmt, value = ("upperLetter" if upper else "lowerLetter"), ord(low) - 96
+        elif roman:
+            fmt, value = ("upperRoman" if upper else "lowerRoman"), roman
+        else:
+            return None
+    return len(m.group(0)), fmt, value, level
+
+
+def _cut_text(spans, n):
+    """Remove the first n characters of the spans' joined text, after its leading blanks (the
+    label and the space after it, which may sit at the start of the next span)."""
+    lead = True
+    for s in spans:
+        if n <= 0:
+            break
+        t = s.text.lstrip() if lead else s.text
+        lead = lead and not t
+        take = min(n, len(t))
+        s.text, n = t[take:], n - take
+    for s in spans:
+        if s.text.strip():
+            s.text = s.text.lstrip()
+            break
+
+
+def _segments(ln):
+    """A line of columns split at its wide gaps -> span lists, one per column. A leading list
+    label stays with the text after it."""
+    ink = _ink(ln)
+    segs = [[ink[0]]]
+    for a, b in zip(ink, ink[1:]):
+        if b.ix0 - a.ix1 > max(4 * max(a.space_w, 1.0), 2.5 * a.size, 12):
+            segs.append([b])
+        else:
+            segs[-1].append(b)
+    if len(segs) > 1 and (_LABEL.match("".join(s.text for s in segs[0]).strip()) or
+                          "".join(s.text for s in segs[0]).strip() in BULLET_CHARS):
+        segs[:2] = [segs[0] + segs[1]]
+    return segs
+
+
+def _aligned_tables(conv, paras, page):
+    """Untagged PDFs: three or more lines of columns in a row, their columns starting at the same
+    x positions, with no lines drawn -> a borderless Word table (one row per line).
+    Returns (tables, the paragraphs left)."""
+    tables, keep, run = [], [], []
+
+    def flush():
+        t = _borderless(conv, run, page) if len(run) >= 3 else None
+        if t:
+            tables.append(t)
+        else:
+            keep.extend([ln] for ln in run)
+        run.clear()
+
+    for p in paras:
+        ln = p[0] if len(p) == 1 else None
+        fits = ln is not None and _tabbed(ln) and (not run or (
+            ln[0].page == run[-1][0].page and 0 < ln[0].y - run[-1][0].y <= 3.0 * max(s.size for s in ln)))
+        if fits:
+            run.append(ln)
+            continue
+        flush()
+        keep.append(p)
+    flush()
+    return tables, keep
+
+
+def _borderless(conv, lines, page):
+    rows = [_segments(ln) for ln in lines]
+    starts = sorted(seg[0].ix0 for segs in rows for seg in segs)
+    cols = []
+    for x in starts:   # column starts: x positions where segments of two or more lines begin
+        if cols and x - cols[-1][-1] <= 8:
+            cols[-1].append(x)
+        else:
+            cols.append([x])
+    cols = [min(c) for c in cols if len(c) >= max(2, 0.3 * len(rows))]
+    if len(cols) < 2 or cols[0] > min(starts) + 8:
+        return None
+    col_of = lambda x: max(k for k, c in enumerate(cols) if c <= x + 8) if x + 8 >= cols[0] else 0
+    if sum(1 for segs in rows if len({col_of(seg[0].ix0) for seg in segs}) >= 2) < 0.6 * len(rows):
+        return None   # most lines must fill two or more of the columns
+    fl, fr = conv.out.frame(page)
+    pad = 2.0
+    right = max(max(s.ix1 for s in _ink(ln)) for ln in lines) + pad
+    bounds = [c - pad for c in cols] + [max(right, cols[-1] + 20)]
+    out_rows = []
+    for segs in rows:
+        cells = [[] for _ in cols]
+        for seg in segs:
+            cells[col_of(seg[0].ix0)] += seg
+        row = []
+        for k, spans in enumerate(cells):
+            bullet = _bullet(spans) if spans else None   # a bulleted label column stays a list
+            if bullet:
+                first = next(s for s in spans if s.text.strip())
+                bullet_x = first.ix0
+                first.text = first.text.lstrip()[1:].lstrip()
+                spans = [s for s in spans if s.text]
+            p = conv.para_from_spans(spans, "Normal", (bounds[k] + pad, bounds[k + 1] - pad)) if spans else None
+            if p and bullet:
+                p.num = (conv.out.bullets.setdefault(bullet, len(conv.out.bullets) + 1), 0)
+                _list_indent(p, bullet_x)
+            row.append(Cell([p] if p else []))
+        out_rows.append(row)
+    t = Table(out_rows, [bounds[k + 1] - bounds[k] for k in range(len(cols))], 0, max(0.0, bounds[0] - fl), set())
+    t.pad, t.page_left = pad, fl
+    t.top, t.bottom = min(s.top for s in lines[0]), max(s.bottom for s in lines[-1])
+    t.x0, t.x1, t.page0, t.page1 = bounds[0], bounds[-1], page, page
+    return t
+
+
+def _list_indent(p, label_x):
+    """Indents of a bulleted/numbered paragraph whose label (bullet or number) Word now draws:
+    the label goes back to where the PDF printed it, the text keeps its own start."""
+    if p.align == "center":  # a list item is never centered: keep it at its indent
+        p.align, p.left, p.first = None, max(0.0, p.x0 - p.fl), 0.0
+    if p.first > 1:   # its other lines start back under the label: label at left, a tab to the text
+        p.tabs = sorted(set(p.tabs) | {p.left + p.first})
+        p.first = 0.0
+        return
+    # Word draws the label at left - hanging and the text at left: hang back to the glyph
+    hang = p.fl + p.left - label_x
+    if hang > 1 and p.first >= -1:
+        p.first = -hang
+
+
 def _rule_from_line(conv, ln, page):
     """A text line made only of '_' (a typed separator) -> horizontal rule paragraph."""
     txt = "".join(s.text for s in ln).strip()
@@ -770,6 +963,7 @@ def _sections(out, pcs, pages, tagged):
 
     bands = _repeated_hf(pcs, pages) if not tagged else [(0.0, pg.height) for pg in pages]
     out.hf_bands = bands
+    deco = _page_rules(pcs) if not tagged else set()   # lines drawn at one height on most pages
     info = []
     for pi, (pc, pg) in enumerate(zip(pcs, pages)):
         H = pg.height
@@ -778,6 +972,11 @@ def _sections(out, pcs, pages, tagged):
         hb, ft = bands[pi]
         x.hr = [r for r in pc.rects if r[3] <= hb + 2] if not tagged else []
         x.fr = [r for r in pc.rects if r[1] >= ft - 2] if not tagged else []
+        # a line under the letterhead / above the footer, repeated on most pages, belongs to them
+        # (the body leaves it out as page decoration)
+        for r in pc.rects:
+            if r[3] - r[1] <= 3 and r[2] - r[0] > 100 and _vpos((r[1] + r[3]) / 2, H) in deco:
+                (x.hr if (r[1] + r[3]) / 2 < H / 2 else x.fr).append(r)
         for o in pc.spans + pc.images:
             y0, y1 = (o.top, o.bottom) if hasattr(o, "text") else (o.y0, o.y1)
             z = None
@@ -873,6 +1072,33 @@ def _sections(out, pcs, pages, tagged):
     return hf
 
 
+def _lone_rules(conv, rects, tables, page):
+    """Horizontal lines of a header/footer that belong to no table (the line under a letterhead,
+    above a footer) -> rule paragraphs. Pieces drawn end to end at one height make one line."""
+    fl, fr = conv.out.frame(page)
+    hs = sorted(((y0 + y1) / 2, x0, x1, color, max(y1 - y0, 0.5)) for x0, y0, x1, y1, color, _ in rects
+                if y1 - y0 <= 2.5 and x1 - x0 > 2 and not any(t.top - 2 <= (y0 + y1) / 2 <= t.bottom + 2
+                                                               and x0 < t.x1 and x1 > t.x0 for t in tables))
+    lines = []
+    for y, x0, x1, color, w in hs:
+        if lines and abs(lines[-1][0] - y) < 1 and x0 <= lines[-1][2] + 2:
+            lines[-1][2] = max(lines[-1][2], x1)
+        else:
+            lines.append([y, x0, x1, color, w])
+    out = []
+    for y, x0, x1, color, w in lines:
+        if x1 - x0 < 0.5 * (fr - fl):   # short marks (underlines, ticks) are not page rules
+            continue
+        r = Para([])
+        r.rule = (color or "000000", w)
+        r.top = r.bottom = y
+        r.x0, r.x1, r.page0, r.page1 = x0, x1, page, page
+        r.fl, r.fw = fl, fr - fl
+        r.left, r.right = max(0.0, x0 - fl), max(0.0, fr - x1)
+        out.append(r)
+    return out
+
+
 def _hf_blocks(conv, x, z, page, npages, sec_len):
     spans, imgs = getattr(x, z), getattr(x, z + "i")
     total_kind = None
@@ -884,6 +1110,7 @@ def _hf_blocks(conv, x, z, page, npages, sec_len):
         tables, used = _grid_tables(conv, spans, rules, page)
         blocks += tables
         spans = [s for s in spans if id(s) not in used]
+        blocks += _lone_rules(conv, rules, tables, page)
     for ln in _lines(sorted(spans, key=lambda s: (round(s.y), s.x0))):
         rule = _rule_from_line(conv, ln, page)
         if rule:

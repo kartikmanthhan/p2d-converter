@@ -58,6 +58,7 @@ class _Part:
         self.w = writer
         self.rels = []
         self.floating = False
+        self.in_cell = 0   # > 0 while writing table cells (sideways text there is cell text direction)
 
     def rel(self, rtype, target, external=False):
         rid = "rId%d" % (len(self.rels) + 1)
@@ -115,9 +116,12 @@ class _Part:
         rid = self.rel("image", "media/" + name)
         self.w.ids += 1
         n = self.w.ids
-        rot, flip = orient
+        rot, flip = orient[:2]
         bx, by = int(w_pt * 12700), int(h_pt * 12700)
         cx, cy = (by, bx) if rot in (90, 270) else (bx, by)  # the picture's own size, before turning
+        if len(orient) > 2:   # any other angle: the footprint is the turned picture's bounding box
+            cx, cy = round(orient[2] * 12700), round(orient[3] * 12700)
+            crop = None   # ponytail: the page-aligned clip does not map onto a tilted picture's sides
         dx, dy = (bx - cx) // 2, (by - cy) // 2   # turning happens about the centre
         src_rect = ""
         if crop:  # srcRect is in 1/1000ths of a percent of the source image
@@ -137,7 +141,7 @@ class _Part:
                     + ('<wp:effectExtent l="%d" t="%d" r="%d" b="%d"/>' % ((max(dx, 0), max(dy, 0)) * 2)
                        if dx > 0 or dy > 0 else ""))
             tail = "</wp:inline>"
-        xfrm = (' rot="%d"' % (rot * 60000) if rot else "") + (' flipH="1"' if flip else "")
+        xfrm = (' rot="%d"' % round(rot * 60000) if rot else "") + (' flipH="1"' if flip else "")
         body = ('<wp:docPr id="%d" name="Picture %d"/>'
                 '<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr>'
                 '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
@@ -196,6 +200,22 @@ class _Part:
                 % ("<w:pageBreakBefore/>" if p.page_break else "", tw(0 if p.pinned else p.before), tw(height),
                    "".join(runs)))
 
+    def vertical(self, p):
+        """Sideways text outside a table: a text box written downwards ("vert") or upwards
+        ("vert270"), anchored at its page position in a paragraph that takes no room."""
+        wps = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+        x0, y0, x1, y1 = p.vbox
+        para = ('<w:p><w:pPr><w:spacing w:before="0" w:after="0"/></w:pPr>%s</w:p>'
+                % "".join(self.run(r, r.fmt) for r in p.runs))
+        box = self._anchor(x0, 0.0, x1 - x0, y1 - y0, 1, wps, lambda cx, cy: (
+            '<wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="%d" cy="%d"/>'
+            '</a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln>'
+            '</wps:spPr><wps:txbx><w:txbxContent>%s</w:txbxContent></wps:txbx>'
+            '<wps:bodyPr rot="0" vert="%s" wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" anchor="ctr">'
+            '<a:noAutofit/></wps:bodyPr></wps:wsp>' % (cx, cy, para, "vert" if p.vert == "tbRl" else "vert270")))
+        return ('<w:p><w:pPr>%s<w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr>%s</w:p>'
+                % ("<w:pageBreakBefore/>" if p.page_break else "", box))
+
     def frames(self, p):
         """Rectangles drawn around the page: outline shapes anchored to the page, behind the text,
         in a 1pt paragraph that starts the page."""
@@ -236,6 +256,8 @@ class _Part:
                     '<w:ind w:left="%d" w:right="%d"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>'
                     % ("<w:pageBreakBefore/>" if p.page_break else "", min(96, max(2, int(round(thick * 8)))),
                        color, tw(p.before), tw(p.left), tw(p.right)))
+        if p.vert and p.vbox and not self.in_cell:
+            return self.vertical(p)
         if p.float:  # anchor-only paragraph: takes (almost) no space in the flow
             self.floating = True
             try:
@@ -341,7 +363,14 @@ class _Part:
                     tcpr += '<w:shd w:val="clear" w:color="auto" w:fill="%s"/>' % cell.shade
                 if cell.valign:
                     tcpr += '<w:vAlign w:val="%s"/>' % cell.valign
-                body = self.blocks(cell.blocks)
+                texts = [b for b in cell.blocks if isinstance(b, Para) and b.text().strip()]
+                if texts and all(b.vert == texts[0].vert for b in texts) and texts[0].vert:
+                    tcpr += '<w:textDirection w:val="%s"/>' % texts[0].vert   # sideways cell text
+                self.in_cell += 1
+                try:
+                    body = self.blocks(cell.blocks)
+                finally:
+                    self.in_cell -= 1
                 if not cell.blocks or isinstance(cell.blocks[-1], Table):
                     body += "<w:p/>"
                 x.append("<w:tc><w:tcPr>%s</w:tcPr>%s</w:tc>" % (tcpr, body))
@@ -407,10 +436,12 @@ def _styles(doc):
 def _numbering(doc):
     abstract, nums = [], []
     for ch, num_id in sorted(doc.bullets.items(), key=lambda kv: kv[1]):
+        # a bullet character, or ("num", format, level text, start value, serial) for a numbered list
+        fmt, text, start = ("bullet", ch, 1) if isinstance(ch, str) else ch[1:4]
         lvls = "".join(
-            '<w:lvl w:ilvl="%d"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val=%s/>'
+            '<w:lvl w:ilvl="%d"><w:start w:val="%d"/><w:numFmt w:val="%s"/><w:lvlText w:val=%s/>'
             '<w:lvlJc w:val="left"/><w:pPr><w:ind w:left="%d" w:hanging="360"/></w:pPr></w:lvl>'
-            % (i, quoteattr(ch), 720 * (i + 1)) for i in range(9))
+            % (i, start, fmt, quoteattr(text.replace("%1", "%%%d" % (i + 1))), 720 * (i + 1)) for i in range(9))
         abstract.append('<w:abstractNum w:abstractNumId="%d"><w:multiLevelType w:val="hybridMultilevel"/>%s'
                         '</w:abstractNum>' % (num_id, lvls))
         nums.append('<w:num w:numId="%d"><w:abstractNumId w:val="%d"/></w:num>' % (num_id, num_id))
