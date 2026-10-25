@@ -2,91 +2,11 @@
 plus bold/italic/family detection for DOCX run formatting.
 
 ponytail: no AFM metrics for the non-embedded standard-14 fonts (flat 500/600
-width guess), no predefined CJK CMaps other than Identity-H/V (2-byte codes).
-"""
+width guess), no predefined CJK CMaps other than Identity-H/V (2-byte codes)."""
 import re
 
-from pdf_parser import Stream, Lexer, Op
-
-# Adobe Glyph List subset -- the names that actually show up in /Differences
-# arrays of Latin documents. uniXXXX / uXXXX[XX] / single-letter names handled in code.
-AGL = {
-    "space": " ", "exclam": "!", "quotedbl": '"', "numbersign": "#", "dollar": "$", "percent": "%",
-    "ampersand": "&", "quotesingle": "'", "parenleft": "(", "parenright": ")", "asterisk": "*",
-    "plus": "+", "comma": ",", "hyphen": "-", "period": ".", "slash": "/", "zero": "0", "one": "1",
-    "two": "2", "three": "3", "four": "4", "five": "5", "six": "6", "seven": "7", "eight": "8",
-    "nine": "9", "colon": ":", "semicolon": ";", "less": "<", "equal": "=", "greater": ">",
-    "question": "?", "at": "@", "bracketleft": "[", "backslash": "\\", "bracketright": "]",
-    "asciicircum": "^", "underscore": "_", "grave": "`", "braceleft": "{", "bar": "|",
-    "braceright": "}", "asciitilde": "~", "bullet": "•", "endash": "–", "emdash": "—",
-    "quoteleft": "‘", "quoteright": "’", "quotedblleft": "“", "quotedblright": "”",
-    "quotesinglbase": "‚", "quotedblbase": "„", "ellipsis": "…", "dagger": "†",
-    "daggerdbl": "‡", "trademark": "™", "copyright": "©", "registered": "®",
-    "degree": "°", "section": "§", "paragraph": "¶", "periodcentered": "·",
-    "minus": "−", "multiply": "×", "divide": "÷", "plusminus": "±",
-    "fi": "fi", "fl": "fl", "ff": "ff", "ffi": "ffi", "ffl": "ffl", "Euro": "€",
-    "sterling": "£", "yen": "¥", "cent": "¢", "nbspace": " ",
-    "nonbreakingspace": " ", "rupee": "₹", "middot": "·", "onehalf": "½",
-    "onequarter": "¼", "threequarters": "¾", "mu": "µ", "germandbls": "ß",
-    "dotlessi": "ı", "circumflex": "ˆ", "tilde": "˜", "perthousand": "‰",
-    "guilsinglleft": "‹", "guilsinglright": "›", "guillemotleft": "«",
-    "guillemotright": "»", "exclamdown": "¡", "questiondown": "¿",
-    "arrowright": "→", "arrowleft": "←", "checkmark": "✓", "square": "■",
-    "H22073": "□", "H18543": "▪", "H18551": "▫", "circle": "○",
-}
-# accented Latin-1 letters: Aacute, eacute, ... -> derive from unicodedata names
-_ACCENTS = {"acute": "ACUTE", "grave": "GRAVE", "circumflex": "CIRCUMFLEX", "dieresis": "DIAERESIS",
-            "tilde": "TILDE", "ring": "RING ABOVE", "cedilla": "CEDILLA", "caron": "CARON"}
-
-
-def glyph_to_unicode(name):
-    if name in AGL:
-        return AGL[name]
-    base = name.split(".")[0].split("_")[0]
-    if base in AGL:
-        return AGL[base]
-    if len(base) == 1:
-        return base
-    m = re.fullmatch(r"uni([0-9A-Fa-f]{4})+", base)
-    if m:
-        h = base[3:]
-        return "".join(chr(int(h[i:i + 4], 16)) for i in range(0, len(h), 4))
-    m = re.fullmatch(r"u([0-9A-Fa-f]{4,6})", base)
-    if m:
-        return chr(int(m.group(1), 16))
-    for suf, uname in _ACCENTS.items():
-        if base.endswith(suf) and len(base) == len(suf) + 1:
-            import unicodedata
-            letter = base[0]
-            case = "CAPITAL" if letter.isupper() else "SMALL"
-            try:
-                return unicodedata.lookup(f"LATIN {case} LETTER {letter.upper()} WITH {uname}")
-            except KeyError:
-                return letter
-    if base in ("AE", "ae", "OE", "oe"):
-        return {"AE": "Æ", "ae": "æ", "OE": "Œ", "oe": "œ"}[base]
-    return ""
-
-
-def _base_table(name):
-    codec = {"WinAnsiEncoding": "cp1252", "MacRomanEncoding": "mac_roman",
-             "PDFDocEncoding": "latin-1"}.get(name, "latin-1")
-    t = {}
-    for i in range(256):
-        try:
-            t[i] = bytes([i]).decode(codec)
-        except UnicodeDecodeError:
-            t[i] = ""
-    if name == "StandardEncoding" or name is None:
-        # StandardEncoding differs from latin-1 mainly in quotes (§D.2)
-        t[0x27], t[0x60] = "’", "‘"
-    return t
-
-
-# Word & friends emit Symbol/Wingdings bullets as Private-Use codepoints
-_PUA_FIX = {"": "•", "": "▪", "": "❖", "": "➢",
-            "": "✓", "": "■", "": "□", "": "□",
-            "": "→", "": "•", "": "-"}
+from ..pdf import Lexer, Op, Stream
+from .glyphs import _PUA_FIX, _base_table, glyph_to_unicode
 
 
 def parse_cmap(data):
@@ -150,6 +70,31 @@ def _u16(b):
     return "".join(_PUA_FIX.get(c, c) for c in s)
 
 
+def truetype_names(data):
+    """(family, style) from an embedded TrueType/OpenType font's 'name' table, e.g.
+    ('Aptos Narrow', 'Bold'); None if there is none. Windows (UTF-16) names preferred."""
+    import struct
+    try:
+        n = struct.unpack(">H", data[4:6])[0]
+        tables = {data[12 + 16 * i:16 + 16 * i]: struct.unpack(">II", data[20 + 16 * i:28 + 16 * i])
+                  for i in range(n)}
+        off, length = tables[b"name"]
+        t = data[off:off + length]
+        count, strings = struct.unpack(">HH", t[2:6])
+        found = {}
+        for i in range(count):
+            pid, _, _, nid, ln, o = struct.unpack(">HHHHHH", t[6 + 12 * i:18 + 12 * i])
+            if nid in (1, 2, 16, 17) and pid in (0, 1, 3):
+                raw = t[strings + o:strings + o + ln]
+                text = raw.decode("utf-16-be", "replace") if pid in (0, 3) else raw.decode("latin-1")
+                if nid not in found or pid == 3:
+                    found[nid] = text.strip()
+    except (KeyError, struct.error, ValueError):
+        return None
+    family = found.get(16) or found.get(1)
+    return (family, found.get(17) or found.get(2) or "") if family else None
+
+
 def truetype_unicode(data):
     """glyph id -> unicode from an embedded TrueType font's 'cmap' table (formats 4 and 12)."""
     import struct
@@ -201,7 +146,43 @@ _STYLE_WORDS = re.compile(r"(?i)(bold|italic|oblique|black|heavy|light|medium|se
                           r"regular|roman|book|condensed|narrow|it|bd|bi|mt|ps)$")
 
 
+# TeX fonts code the style in letters instead of words: CMBX10 is Computer Modern bold extended,
+# SFRM1095 an EC (cm-super) roman, LMRoman10-Bold Latin Modern. Word has none of them; Latin Modern
+# is their maintained successor, so they all map to its three families.
+_TEX_FONT = re.compile(r"^(CM[A-Z]*\d|CMU[A-Z]|(SF|EC|TC)[A-Z]{2}\d|LM(ROMAN|SANS|MONO|MATH))")
+_TEX_SANS = re.compile(r"^(CMSS|CMUSANS|SFSS|SFSX|SFSI|ECSS|ECSX|ECSI|LMSANS)")
+_TEX_MONO = re.compile(r"^(CMTT|CMITT|CMSLTT|CMTCSC|CMUTYPEWRITER|SFTT|SFIT|SFST|ECTT|ECIT|ECST|LMMONO)")
+_TEX_BOLD = re.compile(r"^(CMBX|CMB\d|CMSSBX|CMMIB|CMBSY|SFBX|SFBI|SFSX|ECBX|ECBI|ECSX)")
+
+
+def tex_font(base):
+    """TeX font name -> (Latin Modern family, bold), or None for other fonts."""
+    name = re.sub(r"^[A-Z]{6}\+", "", base or "").upper()
+    if not _TEX_FONT.match(name):
+        return None
+    family = ("Latin Modern Sans" if _TEX_SANS.match(name) else
+              "Latin Modern Mono" if _TEX_MONO.match(name) else "Latin Modern Roman")
+    return family, bool(_TEX_BOLD.match(name))
+
+
+# fonts drawn to the exact widths of the Microsoft core fonts: naming the core font keeps the
+# PDF's line breaks and works on every machine with Word
+_METRIC_TWINS = {"Liberation Serif": "Times New Roman", "Liberation Sans": "Arial", "Liberation Mono": "Courier New",
+                 "Liberation Sans Narrow": "Arial Narrow", "Tinos": "Times New Roman", "Arimo": "Arial",
+                 "Cousine": "Courier New",
+                 # the PDF standard-14 fonts, which Windows only has under these names
+                 "Times": "Times New Roman", "Helvetica": "Arial", "Courier": "Courier New"}
+
+
 def clean_family(base):
+    tex = tex_font(base)
+    if tex:
+        return tex[0]
+    family = _clean_family(base)
+    return _METRIC_TWINS.get(family, family)
+
+
+def _clean_family(base):
     name = re.sub(r"^[A-Z]{6}\+", "", base or "")
     name = re.split(r"[,\-]", name)[0]
     for _ in range(3):
@@ -211,6 +192,9 @@ def clean_family(base):
         name = name2
     name = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name)
     return name.strip() or "Calibri"
+
+
+_PLACEHOLDER = re.compile(r"(?i)(cidfont\+)?(f|t|tt|font)?_?\d*")
 
 
 class Font:
@@ -228,10 +212,17 @@ class Font:
         fd = doc.r(desc_font if desc_font is not None else fdict, "FontDescriptor", {}) or {}
         self.family = clean_family(self.basefont)
         lower = self.basefont.lower()
+        if _PLACEHOLDER.fullmatch(re.sub(r"^[A-Z]{6}\+", "", self.basefont)):
+            # a made-up name ('CIDFont+F2', 'F4'): the embedded font file still knows its real one
+            ff = doc.r(fd, "FontFile2") or doc.r(fd, "FontFile3")
+            names = truetype_names(doc.stream_data(ff)) if isinstance(ff, Stream) else None
+            if names:
+                self.family = clean_family(names[0].replace(" ", ""))
+                lower = (names[0] + " " + names[1]).lower()
         flags = doc.r(fd, "Flags", 0) or 0
         weight = doc.r(fd, "FontWeight", 400) or 400
         self.bold = (any(w in lower for w in ("bold", "black", "heavy", "semibold", "demi"))
-                     or weight >= 600 or bool(flags & (1 << 18)))
+                     or weight >= 600 or bool(flags & (1 << 18)) or bool((tex_font(self.basefont) or (0, 0))[1]))
         self.italic = ("italic" in lower or "oblique" in lower or bool(flags & (1 << 6))
                        or abs(float(doc.r(fd, "ItalicAngle", 0) or 0)) > 0.5)
         self.symbolic = bool(flags & 4) and not (flags & 32)
@@ -344,17 +335,3 @@ class Font:
             w = self.widths.get(code, self.dw)
             out.append((u, (w or 0) * self.matrix_scale, k == 1 and code == 32))
         return out
-
-
-if __name__ == "__main__":
-    assert clean_family("ABCDEF+TimesNewRomanPS-BoldMT") == "Times New Roman"
-    assert clean_family("ArialMT") == "Arial"
-    assert clean_family("Calibri,Bold") == "Calibri"
-    assert glyph_to_unicode("eacute") == "é" and glyph_to_unicode("uni20AC") == "€"
-    cm, lens = parse_cmap(b"1 begincodespacerange <0000> <FFFF> endcodespacerange "
-                          b"2 beginbfchar <0003> <0020> <0011> <F0B7> endbfchar "
-                          b"1 beginbfrange <0024> <0026> <0041> endbfrange "
-                          b"1 beginbfrange <0030> <0031> [<0078> <00660069>] endbfrange")
-    assert lens == [2] and cm[(2, 3)] == " " and cm[(2, 0x11)] == "•"
-    assert cm[(2, 0x26)] == "C" and cm[(2, 0x31)] == "fi"
-    print("fonts OK")

@@ -1,0 +1,4 @@
+prune old
+prune tools
+prune tests/corpus
+exclude tests/corpus.txt

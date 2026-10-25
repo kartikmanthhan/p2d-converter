@@ -1,12 +1,12 @@
-"""Self-check: hand-build a tiny Tagged PDF in bytes, convert it, inspect the DOCX XML.
-Run: python3 test_convert.py
-"""
-import os
-import tempfile
+"""End-to-end: hand-build tiny tagged and untagged PDFs byte by byte, convert them, inspect the DOCX XML."""
+import io
 import zipfile
 import zlib
 
-from convert import convert
+import pytest
+from pdfbuild import write_pdf
+
+import p2d
 
 CONTENT = b"""
 /Artifact <</Type /Pagination /Subtype /Header>> BDC BT /F1 9 Tf 72 800 Td (Header Text) Tj ET EMC
@@ -52,53 +52,70 @@ def build_pdf(tagged=True):
             b" << /Type /StructElem /S /TD /Pg 3 0 R /K 7 >>] >>",
         22: b"<< /Type /StructElem /S /Figure /Pg 3 0 R /K 8 >>",
     }
-    out = bytearray(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
-    offsets = {}
-    for num in sorted(objs):
-        offsets[num] = len(out)
-        out += b"%d 0 obj\n" % num + objs[num] + b"\nendobj\n"
-    size = max(objs) + 1
-    xref = len(out)
-    out += b"xref\n0 %d\n0000000000 65535 f \n" % size
-    for num in range(1, size):
-        out += (b"%010d 00000 n \n" % offsets[num]) if num in offsets else b"0000000000 65535 f \n"
-    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (size, xref)
-    return bytes(out)
+    return write_pdf(objs)
 
 
-def run(tagged):
-    with tempfile.TemporaryDirectory() as d:
-        pdf, docx = os.path.join(d, "t.pdf"), os.path.join(d, "t.docx")
-        with open(pdf, "wb") as f:
-            f.write(build_pdf(tagged))
-        convert(pdf, docx)
-        z = zipfile.ZipFile(docx)
-        return {n: z.read(n) for n in z.namelist()}
+def convert(tagged):
+    z = zipfile.ZipFile(io.BytesIO(p2d.convert_bytes(build_pdf(tagged))))
+    return {n: z.read(n) for n in z.namelist()}
 
 
-def main():
-    parts = run(tagged=True)
-    doc = parts["word/document.xml"].decode()
+@pytest.fixture(scope="module")
+def tagged_parts():
+    return convert(tagged=True)
+
+
+def test_heading_and_paragraph(tagged_parts):
+    doc = tagged_parts["word/document.xml"].decode()
     assert '<w:pStyle w:val="Heading1"/>' in doc and ">Title<" in doc, "H1 -> Heading1"
     assert "Hello world" in doc, "P text with inter-span space"
-    assert "<w:numPr>" in doc and "•" in parts["word/numbering.xml"].decode(), "bullet list"
+
+
+def test_bullet_list(tagged_parts):
+    doc = tagged_parts["word/document.xml"].decode()
+    assert "<w:numPr>" in doc and "•" in tagged_parts["word/numbering.xml"].decode(), "bullet list"
     assert "First item" in doc and "•" not in doc, "bullet label becomes numbering, not text"
+
+
+def test_ruled_table(tagged_parts):
+    doc = tagged_parts["word/document.xml"].decode()
     assert doc.count("<w:tbl>") == 1 and doc.count("<w:tc>") == 4, "2x2 table"
     assert all(c in doc for c in (">A1<", ">B1<", ">A2<", ">B2<")), "table cell text"
     assert doc.count("<w:tcBorders>") == 4 and 'w:val="nil"' not in doc, "ruled grid -> every cell edge drawn"
-    assert "<w:drawing>" in doc and any(n.startswith("word/media/") for n in parts), "figure image"
-    hdr = next(v.decode() for k, v in parts.items() if k.startswith("word/header"))
-    ftr = next(v.decode() for k, v in parts.items() if k.startswith("word/footer"))
+
+
+def test_figure_image(tagged_parts):
+    doc = tagged_parts["word/document.xml"].decode()
+    assert "<w:drawing>" in doc and any(n.startswith("word/media/") for n in tagged_parts), "figure image"
+
+
+def test_header_footer(tagged_parts):
+    doc = tagged_parts["word/document.xml"].decode()
+    hdr = next(v.decode() for k, v in tagged_parts.items() if k.startswith("word/header"))
+    ftr = next(v.decode() for k, v in tagged_parts.items() if k.startswith("word/footer"))
     assert "Header Text" in hdr, "header artifact -> header part"
     assert 'w:instr=" PAGE "' in ftr and "NUMPAGES" in ftr, "page number fields"
     assert "Header Text" not in doc and "Page 1" not in doc, "artifacts stay out of the body"
+
+
+def test_page_size(tagged_parts):
+    doc = tagged_parts["word/document.xml"].decode()
     assert 'w:w="12240" w:h="16840"' in doc, "page size from MediaBox (A4-ish 612x842)"
 
-    parts = run(tagged=False)
-    doc = parts["word/document.xml"].decode()
+
+def test_untagged_fallback():
+    doc = convert(tagged=False)["word/document.xml"].decode()
     assert "Title" in doc and "Hello world" in doc and "First item" in doc, "untagged fallback keeps text"
-    print("OK: tagged + untagged synthetic PDFs -> DOCX")
 
 
-if __name__ == "__main__":
-    main()
+def test_convert_paths(tmp_path):
+    src = tmp_path / "t.pdf"
+    src.write_bytes(build_pdf(True))
+    out = p2d.convert(src)
+    assert out == tmp_path / "t.docx" and zipfile.is_zipfile(out)
+    assert p2d.convert(str(src), tmp_path / "x.docx") == tmp_path / "x.docx"
+
+
+def test_not_a_pdf():
+    with pytest.raises(p2d.PDFError):
+        p2d.convert_bytes(b"hello")

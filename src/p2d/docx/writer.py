@@ -1,12 +1,11 @@
 """Block model -> .docx (WordprocessingML, ECMA-376). A .docx is a zip of XML parts,
-written here by hand with zipfile. No python-docx.
-"""
+written here by hand with zipfile. No python-docx."""
 import re
 import time
 import zipfile
 from xml.sax.saxutils import escape, quoteattr
 
-from model import Para, Table
+from ..model import Para, Table
 
 W_NS = ('xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
@@ -14,18 +13,38 @@ W_NS = ('xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" 
         'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
         'xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" '
         'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"')
+
+
 XML_HEAD = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+
+
 REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+
+
 CT = "application/vnd.openxmlformats-officedocument.wordprocessingml."
+
+
 _BAD_XML = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")
 
 
 _EMPTY_PPR = '<w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr>'
+
+
 _SEP = "<w:p><w:pPr>%s</w:pPr></w:p>" % _EMPTY_PPR
 
 
 def _t(text):
     return escape(_BAD_XML.sub("", text))
+
+
+def _source_sides(crop, rot, flip):
+    """Crop (left, top, right, bottom) as seen on the page -> the same sides of the source image,
+    which is mirrored and then turned `rot` degrees clockwise to be drawn."""
+    k = rot // 90
+    sides = [crop[(j + k) % 4] for j in range(4)]
+    if flip:
+        sides[0], sides[2] = sides[2], sides[0]
+    return sides
 
 
 def tw(pt):
@@ -88,37 +107,45 @@ class _Part:
         inner = "<w:tab/>".join('<w:t xml:space="preserve">%s</w:t>' % _t(p) for p in parts if True)
         return "<w:r>%s%s</w:r>" % (self.rpr(r.fmt), inner)
 
-    def image(self, ext, data, w_pt, h_pt, pos=None, crop=None, floating=False):
+    def image(self, ext, data, w_pt, h_pt, pos=None, crop=None, orient=(0, False), floating=False, yoff=0.0):
+        """w_pt x h_pt is the picture's footprint on the page; orient turns and mirrors it there."""
         name = self.w.media.get(data)
         if name is None:
             name = self.w.media[data] = "image%d.%s" % (len(self.w.media) + 1, ext)
         rid = self.rel("image", "media/" + name)
         self.w.ids += 1
         n = self.w.ids
-        cx, cy = int(w_pt * 12700), int(h_pt * 12700)
+        rot, flip = orient
+        bx, by = int(w_pt * 12700), int(h_pt * 12700)
+        cx, cy = (by, bx) if rot in (90, 270) else (bx, by)  # the picture's own size, before turning
+        dx, dy = (bx - cx) // 2, (by - cy) // 2   # turning happens about the centre
         src_rect = ""
         if crop:  # srcRect is in 1/1000ths of a percent of the source image
-            src_rect = '<a:srcRect l="%d" t="%d" r="%d" b="%d"/>' % tuple(int(v * 100000) for v in crop)
+            src_rect = '<a:srcRect l="%d" t="%d" r="%d" b="%d"/>' % tuple(int(v * 100000) for v in
+                                                                         _source_sides(crop, rot, flip))
         if floating and pos:
             head = ('<wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" '
                     'relativeHeight="%d" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">'
                     '<wp:simplePos x="0" y="0"/>'
                     '<wp:positionH relativeFrom="page"><wp:posOffset>%d</wp:posOffset></wp:positionH>'
-                    '<wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>'
+                    '<wp:positionV relativeFrom="paragraph"><wp:posOffset>%d</wp:posOffset></wp:positionV>'
                     '<wp:extent cx="%d" cy="%d"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>'
-                    % (251658240 + n, int(pos[0] * 12700), cx, cy))
+                    % (251658240 + n, int(pos[0] * 12700) + dx, int(yoff * 12700) + dy, cx, cy))
             tail = "</wp:anchor>"
         else:
-            head = '<wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="%d" cy="%d"/>' % (cx, cy)
+            head = ('<wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="%d" cy="%d"/>' % (cx, cy)
+                    + ('<wp:effectExtent l="%d" t="%d" r="%d" b="%d"/>' % ((max(dx, 0), max(dy, 0)) * 2)
+                       if dx > 0 or dy > 0 else ""))
             tail = "</wp:inline>"
+        xfrm = (' rot="%d"' % (rot * 60000) if rot else "") + (' flipH="1"' if flip else "")
         body = ('<wp:docPr id="%d" name="Picture %d"/>'
                 '<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr>'
                 '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
                 '<pic:pic><pic:nvPicPr><pic:cNvPr id="%d" name="%s"/><pic:cNvPicPr/></pic:nvPicPr>'
                 '<pic:blipFill><a:blip r:embed="%s"/>%s<a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
-                '<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="%d" cy="%d"/></a:xfrm>'
+                '<pic:spPr><a:xfrm%s><a:off x="0" y="0"/><a:ext cx="%d" cy="%d"/></a:xfrm>'
                 '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>'
-                '</a:graphicData></a:graphic>' % (n, n, n, name, rid, src_rect, cx, cy))
+                '</a:graphicData></a:graphic>' % (n, n, n, name, rid, src_rect, xfrm, cx, cy))
         return '<w:r><w:drawing>' + head + body + tail + '</w:drawing></w:r>'
 
     # -- blocks
@@ -143,12 +170,10 @@ class _Part:
         wps = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
         runs = []
         for order, (kind, x, y, w, h, z, data) in enumerate(sorted(items, key=lambda it: it[5])):
-            yoff = y - box[1]
+            yoff = y if p.pinned else y - box[1]
             if kind == "img":
-                ext, blob, crop = data
-                xml = self.image(ext, blob, w, h, (x, y), crop, floating=True)
-                xml = xml.replace('<wp:posOffset>0</wp:posOffset></wp:positionV>',
-                                  '<wp:posOffset>%d</wp:posOffset></wp:positionV>' % int(yoff * 12700), 1)
+                ext, blob, crop, orient = data
+                xml = self.image(ext, blob, w, h, (x, y), crop, orient, floating=True, yoff=yoff)
                 runs.append(xml.replace('relativeHeight="%d"' % (251658240 + self.w.ids),
                                         'relativeHeight="%d"' % (251658240 + order), 1))
             elif kind == "path":
@@ -163,10 +188,42 @@ class _Part:
                     '<wps:bodyPr rot="0" wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" anchor="t"><a:noAutofit/>'
                     '</wps:bodyPr></wps:wsp>' % (cx, cy, para))))
         height = max(box[3] - box[1], 1.0)
+        if p.pinned:  # fills the text area; the drawings are placed against the page
+            height = p.pinned - 1
+            runs = [r.replace('<wp:positionV relativeFrom="paragraph">', '<wp:positionV relativeFrom="page">')
+                    for r in runs]
         return ('<w:p><w:pPr>%s<w:spacing w:before="%d" w:after="0" w:line="%d" w:lineRule="exact"/></w:pPr>%s</w:p>'
-                % ("<w:pageBreakBefore/>" if p.page_break else "", tw(p.before), tw(height), "".join(runs)))
+                % ("<w:pageBreakBefore/>" if p.page_break else "", tw(0 if p.pinned else p.before), tw(height),
+                   "".join(runs)))
+
+    def frames(self, p):
+        """Rectangles drawn around the page: outline shapes anchored to the page, behind the text,
+        in a 1pt paragraph that starts the page."""
+        wps = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+        runs = []
+        for i, (x0, y0, x1, y1, color, width) in enumerate(p.frames):
+            n = self.w.ids = self.w.ids + 1
+            cx, cy = max(int((x1 - x0) * 12700), 1), max(int((y1 - y0) * 12700), 1)
+            runs.append(
+                '<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" '
+                'relativeHeight="%d" behindDoc="1" locked="0" layoutInCell="1" allowOverlap="1">'
+                '<wp:simplePos x="0" y="0"/>'
+                '<wp:positionH relativeFrom="page"><wp:posOffset>%d</wp:posOffset></wp:positionH>'
+                '<wp:positionV relativeFrom="page"><wp:posOffset>%d</wp:posOffset></wp:positionV>'
+                '<wp:extent cx="%d" cy="%d"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>'
+                '<wp:docPr id="%d" name="Frame %d"/><wp:cNvGraphicFramePr/>'
+                '<a:graphic><a:graphicData uri="%s"><wps:wsp><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/>'
+                '<a:ext cx="%d" cy="%d"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/>'
+                '<a:ln w="%d"><a:solidFill><a:srgbClr val="%s"/></a:solidFill></a:ln></wps:spPr><wps:bodyPr/>'
+                '</wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>'
+                % (251658240 + i, int(x0 * 12700), int(y0 * 12700), cx, cy, n, n, wps, cx, cy,
+                   max(int(width * 12700), 3175), color or "000000"))
+        return ('<w:p><w:pPr>%s%s</w:pPr>%s</w:p>'
+                % ("<w:pageBreakBefore/>" if p.page_break else "", _EMPTY_PPR, "".join(runs)))
 
     def para(self, p):
+        if p.frames:
+            return self.frames(p)
         if p.spacer:
             return ('<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="%d" w:lineRule="exact"/>'
                     '<w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>' % max(tw(p.spacer), 20))
@@ -201,7 +258,8 @@ class _Part:
         if p.tabs or p.rtab:
             ppr.append("<w:tabs>%s%s</w:tabs>" % (
                 "".join('<w:tab w:val="left" w:pos="%d"/>' % tw(t) for t in p.tabs if not p.rtab or t < p.rtab - 6),
-                '<w:tab w:val="right" w:leader="dot" w:pos="%d"/>' % tw(p.rtab) if p.rtab else ""))
+                '<w:tab w:val="right"%s w:pos="%d"/>' % (' w:leader="%s"' % p.rtab_leader if p.rtab_leader else "",
+                                                         tw(p.rtab)) if p.rtab else ""))
         sp = '<w:spacing w:before="%d" w:after="0"' % tw(p.before)
         if p.line:
             sp += ' w:line="%d" w:lineRule="atLeast"' % tw(p.line)
@@ -290,7 +348,11 @@ class _Part:
                 col += cell.span
             x.append("</w:tr>")
         x.append("</w:tbl>")
-        pre = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>' if t.page_break else ""
+        # a table cannot start a page itself: an empty paragraph does (pageBreakBefore, not a
+        # break character, so it never takes a line at the bottom of a full page) and its height
+        # keeps the table's distance from the top margin
+        pre = ('<w:p><w:pPr><w:pageBreakBefore/><w:spacing w:before="0" w:after="0" w:line="%d" w:lineRule="exact"/>'
+               '<w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>' % max(tw(t.before), 20)) if t.page_break else ""
         if t.gap_before and t.before > 1 and not t.page_break:
             pre += ('<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="%d" w:lineRule="exact"/>'
                     '<w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>' % max(tw(t.before), 20))
@@ -356,8 +418,6 @@ def _numbering(doc):
                        + "".join(abstract) + "".join(nums) + "</w:numbering>")
 
 
-
-
 def _shape_xml(path, ox, oy, cx, cy):
     """PathItem -> DrawingML custom-geometry shape (coordinates in EMU relative to its box)."""
     e = lambda v, o: max(0, int((v - o) * 12700))
@@ -382,6 +442,21 @@ def _shape_xml(path, ox, oy, cx, cy):
             '<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="r" b="b"/>'
             '<a:pathLst><a:path w="%d" h="%d">%s</a:path></a:pathLst></a:custGeom>%s%s</wps:spPr>'
             '<wps:bodyPr/></wps:wsp>' % (cx, cy, cx, cy, "".join(body), fill, ln))
+
+
+# fonts the converter names that Word rarely has: the font table tells Word what to fall back to
+_FONT_FALLBACK = {"Latin Modern Roman": ("Times New Roman", "roman"), "Latin Modern Sans": ("Arial", "swiss"),
+                  "Latin Modern Mono": ("Courier New", "modern"),
+                  # Office 365's newer default fonts, missing from older Word and other editors
+                  "Aptos": ("Calibri", "swiss"), "Aptos Narrow": ("Arial Narrow", "swiss"),
+                  "Aptos Display": ("Calibri Light", "swiss")}
+
+
+def _font_entry(name):
+    if name not in _FONT_FALLBACK:
+        return "<w:font w:name=%s/>" % quoteattr(name)
+    alt, family = _FONT_FALLBACK[name]
+    return '<w:font w:name=%s><w:altName w:val=%s/><w:family w:val="%s"/></w:font>' % (quoteattr(name), quoteattr(alt), family)
 
 
 class DocxWriter:
@@ -478,7 +553,7 @@ class DocxWriter:
             z.writestr("word/styles.xml", _styles(doc))
             z.writestr("word/settings.xml", SETTINGS_XML)
             z.writestr("word/fontTable.xml", XML_HEAD + '<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-                       + "".join("<w:font w:name=%s/>" % quoteattr(f) for f in sorted(self.fonts)) + "</w:fonts>")
+                       + "".join(_font_entry(f) for f in sorted(self.fonts)) + "</w:fonts>")
             now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             z.writestr("docProps/core.xml", XML_HEAD + (
                 '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" '

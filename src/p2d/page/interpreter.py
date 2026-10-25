@@ -3,85 +3,15 @@
 Produces, per page, positioned text spans (tagged with their MCID / artifact type),
 image placements and painted rectangles/lines, all in top-left-origin points.
 
-ponytail: /Rotate is ignored (Word/most office exports are unrotated); shading,
-patterns and clipping are not modelled -- only what's needed for DOCX output.
-"""
-from pdf_parser import Lexer, Op, Stream, Name
-from fonts import Font
+/Rotate is applied: coordinates are those of the page as displayed.
 
-IDENT = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+ponytail: shading, patterns and clipping are not modelled -- only what's needed for DOCX output."""
+import math
 
-
-def mul(m, n):
-    a, b, c, d, e, f = m
-    A, B, C, D, E, F = n
-    return (a * A + b * C, a * B + b * D, c * A + d * C, c * B + d * D,
-            e * A + f * C + E, e * B + f * D + F)
-
-
-def apply(m, x, y):
-    return x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]
-
-
-class Span:
-    __slots__ = ("text", "x0", "x1", "y", "size", "font", "color", "mcid", "art", "page", "underline", "space_w", "seq")
-
-    def __init__(self, **kw):
-        for k, v in kw.items():
-            setattr(self, k, v)
-        self.underline = False
-
-    @property
-    def ix0(self):  # ink extent: leading/trailing spaces excluded
-        return self.x0 + (len(self.text) - len(self.text.lstrip())) * self.space_w
-
-    @property
-    def ix1(self):
-        return max(self.ix0, self.x1 - (len(self.text) - len(self.text.rstrip())) * self.space_w)
-
-    @property
-    def top(self):
-        return self.y - self.size * 0.8
-
-    @property
-    def bottom(self):
-        return self.y + self.size * 0.25
-
-    def __repr__(self):
-        return f"Span({self.text!r} @{self.x0:.0f},{self.y:.0f} mcid={self.mcid} art={self.art})"
-
-
-class ImagePlacement:
-    __slots__ = ("x0", "y0", "x1", "y1", "stream", "inline", "mcid", "art", "page", "clip", "seq")
-
-    def __init__(self, **kw):
-        for k, v in kw.items():
-            setattr(self, k, v)
-
-    ix0 = property(lambda self: self.x0)
-    ix1 = property(lambda self: self.x1)
-
-    def __repr__(self):
-        return f"Image({self.x0:.0f},{self.y0:.0f}-{self.x1:.0f},{self.y1:.0f} mcid={self.mcid})"
-
-
-class PathItem:
-    """A painted vector path in page points: segs = [("m", x, y) | ("l", x, y) | ("c", x1, y1, x2, y2, x, y) | ("h",)]."""
-    __slots__ = ("segs", "x0", "y0", "x1", "y1", "fill", "stroke", "lw", "art", "seq")
-
-    def __init__(self, **kw):
-        for k, v in kw.items():
-            setattr(self, k, v)
-
-
-class PageContent:
-    def __init__(self, page):
-        self.page = page
-        self.spans = []
-        self.images = []
-        self.rects = []   # (x0, y0, x1, y1, color, filled)
-        self.paths = []   # PathItem, for re-drawing shapes over pictures
-        self.links = []   # (x0, y0, x1, y1, uri) from /Link annotations (§12.5.6.5)
+from ..pdf import Lexer, Name, Op, Stream
+from .fonts import Font
+from .items import ImagePlacement, PageContent, PathItem, Span
+from .matrix import IDENT, apply, mul
 
 
 def _color(comps):
@@ -95,6 +25,21 @@ def _color(comps):
         c, m, y, k = vals
         return "%02X%02X%02X" % tuple(int(255 * (1 - min(1, v + k))) for v in (c, m, y))
     return None
+
+
+def _drop_overprints(spans):
+    """"Fake bold": the same text drawn again a fraction of a point to the side. Keep the first copy."""
+    seen = {}
+    out = []
+    for s in spans:
+        key = (s.text, round(s.size, 1), s.mcid, s.art)
+        tol = max(0.2, 0.12 * s.size)
+        near = seen.setdefault(key, [])
+        if any(abs(s.x0 - x) <= tol and abs(s.y - y) <= tol for x, y in near):
+            continue
+        near.append((s.x0, s.y))
+        out.append(s)
+    return out
 
 
 class _GS:
@@ -134,8 +79,14 @@ class Interpreter:
         out = PageContent(page)
         self.page_index = page_index
         self.seq = 0
-        self.box = page.box
-        self._run(page.contents(), page.resources, IDENT, out, [], depth=0)
+        # /Rotate turns the page clockwise for display: map user space onto the upright page
+        x0, y0, x1, y1 = page.box
+        base = {90: (0.0, -1.0, 1.0, 0.0, -y0, x1), 180: (-1.0, 0.0, 0.0, -1.0, x1, y1),
+                270: (0.0, 1.0, -1.0, 0.0, y1, -x0)}.get(page.rotate)
+        self.box = (0.0, 0.0, page.width, page.height) if base else page.box
+        base = base or IDENT
+        self._run(page.contents(), page.resources, base, out, [], depth=0)
+        out.spans = _drop_overprints(out.spans)
         for a in self.doc.r(page.dict, "Annots", []) or []:
             a = self.doc.resolve(a)
             if not isinstance(a, dict) or self.doc.r(a, "Subtype") != "Link":
@@ -145,7 +96,7 @@ class Interpreter:
             rect = self.doc.r(a, "Rect")
             if isinstance(uri, bytes) and isinstance(rect, list) and len(rect) == 4:
                 x0, y0, x1, y1 = (float(self.doc.resolve(v) or 0) for v in rect)
-                (ax, ay), (bx, by) = self._page_pt(x0, y0), self._page_pt(x1, y1)
+                (ax, ay), (bx, by) = self._page_pt(*apply(base, x0, y0)), self._page_pt(*apply(base, x1, y1))
                 out.links.append((min(ax, bx), min(ay, by), max(ax, bx), max(ay, by),
                                   uri.decode("utf-8", "replace").strip()))
         return out
@@ -201,43 +152,64 @@ class Interpreter:
             return mcid, art
 
         def show(items):
-            """items: list of bytes / numbers (TJ array semantics)."""
+            """items: list of bytes / numbers (TJ array semantics).
+
+            A kern before the first glyph moves where the span starts, and a kern of 1 em or more
+            ends the span and starts a new one after the gap: pdfTeX places tabular columns and
+            \\hfill-aligned text (dates flush right) with such kerns instead of separate Td moves.
+            """
             nonlocal tm
             f = gs.font
             if f is None:
                 return
             fs, th = gs.size, gs.tz
-            trm0 = mul((fs * th, 0, 0, fs, 0, gs.ts), mul(tm, gs.ctm))
-            x_start, y_start = apply(trm0, 0, 0)
-            text = []
-            adv = 0.0  # text-space units along the baseline
             space_w = (f.widths.get(32, f.dw) if not f.cid else f.dw) * f.matrix_scale * fs
+            text = []
+            adv = 0.0  # text-space units along the baseline, from the start of the current span
+            # only for upright left-to-right text: rotated text keeps one span with the kerns inside
+            m = mul(tm, gs.ctm)
+            upright = abs(m[1]) < 1e-6 and abs(m[2]) < 1e-6 and m[0] > 0 and m[3] > 0
+            glyphs = not upright
+
+            def emit():
+                s = "".join(text)
+                if not s or gs.tr == 7:
+                    return
+                trm0 = mul((fs * th, 0, 0, fs, 0, gs.ts), mul(tm, gs.ctm))
+                trm1 = mul((fs * th, 0, 0, fs, 0, gs.ts), mul(mul((1, 0, 0, 1, adv, 0), tm), gs.ctm))
+                x_start, y_start = apply(trm0, 0, 0)
+                x_end, _ = apply(trm1, 0, 0)
+                vscale = (trm0[2] ** 2 + trm0[3] ** 2) ** 0.5
+                px0, py = self._page_pt(min(x_start, x_end), y_start)
+                px1, _ = self._page_pt(max(x_start, x_end), y_start)
+                mcid, art = cur_mc()
+                out.spans.append(Span(text=s, x0=px0, x1=px1, y=py, size=round(vscale, 2), font=f,
+                                      color=gs.fill, mcid=mcid, art=art, page=self.page_index,
+                                      space_w=space_w * (vscale / fs if fs else 1), seq=self._next()))
+
             for it in items:
                 if isinstance(it, (int, float)):
-                    d = -it / 1000.0 * fs
-                    if -it > 180 and text and not text[-1].endswith(" "):
-                        text.append(" ")
-                    adv += d * th
+                    d = -it / 1000.0 * fs * th
+                    if not glyphs:
+                        tm = mul((1, 0, 0, 1, d, 0), tm)
+                    elif -it >= 1000 and upright:
+                        emit()
+                        tm = mul((1, 0, 0, 1, adv + d, 0), tm)
+                        text, adv, glyphs = [], 0.0, False
+                    else:
+                        if -it > 180 and text and not text[-1].endswith(" "):
+                            text.append(" ")
+                        adv += d
                     continue
                 if not isinstance(it, bytes):
                     continue
                 for u, w0, is_sp in f.decode(it):
+                    glyphs = True
                     adv += (w0 * fs + gs.tc + (gs.tw if is_sp else 0)) * th
                     if u:
                         text.append(u)
+            emit()
             tm = mul((1, 0, 0, 1, adv, 0), tm)
-            s = "".join(text)
-            if not s or gs.tr == 7:
-                return
-            trm1 = mul((fs * th, 0, 0, fs, 0, gs.ts), mul(tm, gs.ctm))
-            x_end, _ = apply(trm1, 0, 0)
-            vscale = (trm0[2] ** 2 + trm0[3] ** 2) ** 0.5
-            px0, py = self._page_pt(min(x_start, x_end), y_start)
-            px1, _ = self._page_pt(max(x_start, x_end), y_start)
-            mcid, art = cur_mc()
-            out.spans.append(Span(text=s, x0=px0, x1=px1, y=py, size=round(vscale, 2), font=f,
-                                  color=gs.fill, mcid=mcid, art=art, page=self.page_index,
-                                  space_w=space_w * (vscale / fs if fs else 1), seq=self._next()))
 
         def apply_clip():
             nonlocal clip_pending
@@ -257,7 +229,9 @@ class Interpreter:
                     continue
                 pts = [self._page_pt(*apply(gs.ctm, x, y)) for x, y in sp]
                 xs, ys = [p[0] for p in pts], [p[1] for p in pts]
-                out.rects.append((min(xs), min(ys), max(xs), max(ys), gs.fill, filled))
+                # a stroked-only path shows the stroke color (the fill color may be anything,
+                # e.g. white left over from painting the page background)
+                out.rects.append((min(xs), min(ys), max(xs), max(ys), gs.fill if filled else gs.stroke, filled))
             if not segs:
                 return
             tsegs, xs, ys = [], [], []
@@ -437,21 +411,34 @@ class Interpreter:
         xs, ys = [p[0] for p in pts], [p[1] for p in pts]
         return min(xs), min(ys), max(xs), max(ys)
 
+    def _orient(self, gs):
+        """How the picture is turned on the page: (clockwise quarter turns in degrees, mirrored).
+        A picture drawn at any other angle is reported upright."""
+        (ox, oy), (rx, ry), (ux, uy) = [self._page_pt(*apply(gs.ctm, x, y)) for x, y in ((0, 0), (1, 0), (0, 1))]
+        rx, ry, ux, uy = rx - ox, ry - oy, ux - ox, uy - oy
+        flip = rx * uy - ry * ux > 0  # upright: x axis right, y axis up (page y grows down)
+        if flip:
+            rx, ry = -rx, -ry
+        angle = math.degrees(math.atan2(ry, rx)) % 360
+        rot = round(angle / 90) % 4 * 90
+        if abs((angle - rot + 180) % 360 - 180) > 1:
+            return 0, False
+        return rot, flip
+
     def _do(self, name, res, gs, out, mc_stack, depth):
         xo = self.doc.r(self.doc.r(res, "XObject", {}), name)
         if not isinstance(xo, Stream):
             return
         st = xo.get("Subtype")
         if st == "Image":
-            if xo.get("ImageMask"):
-                return
             x0, y0, x1, y1 = self._place(gs)
             if x1 - x0 < 2 or y1 - y0 < 2:
                 return
             mcid, art = self._cur_mc(mc_stack)
             out.images.append(ImagePlacement(x0=x0, y0=y0, x1=x1, y1=y1, stream=xo, inline=False,
                                              mcid=mcid, art=art, page=self.page_index, clip=gs.clip,
-                                             seq=self._next()))
+                                             seq=self._next(), fill=gs.fill if xo.get("ImageMask") else None,
+                                             orient=self._orient(gs)))
         elif st == "Form" and depth < 8:
             m = self.doc.r(xo, "Matrix", list(IDENT)) or list(IDENT)
             sub_res = self.doc.r(xo, "Resources") or res
@@ -478,10 +465,9 @@ class Interpreter:
                 break
             e += 2
         lx.pos = e + 2
-        if d.get("IM") or d.get("ImageMask"):
-            return
         x0, y0, x1, y1 = self._place(gs)
         mcid, art = self._cur_mc(mc_stack)
         out.images.append(ImagePlacement(x0=x0, y0=y0, x1=x1, y1=y1, stream=Stream(d, data[start:e].rstrip()),
                                          inline=True, mcid=mcid, art=art, page=self.page_index, clip=gs.clip,
-                                         seq=self._next()))
+                                         seq=self._next(), fill=gs.fill if d.get("IM") or d.get("ImageMask") else None,
+                                         orient=self._orient(gs)))
