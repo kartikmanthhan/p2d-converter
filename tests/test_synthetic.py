@@ -4,6 +4,7 @@ import zipfile
 import zlib
 
 import pytest
+from pdfbuild import write_pdf
 
 import p2d
 
@@ -51,19 +52,7 @@ def build_pdf(tagged=True):
             b" << /Type /StructElem /S /TD /Pg 3 0 R /K 7 >>] >>",
         22: b"<< /Type /StructElem /S /Figure /Pg 3 0 R /K 8 >>",
     }
-    out = bytearray(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
-    offsets = {}
-    for num in sorted(objs):
-        offsets[num] = len(out)
-        out += b"%d 0 obj\n" % num + objs[num] + b"\nendobj\n"
-    size = max(objs) + 1
-    xref = len(out)
-    out += b"xref\n0 %d\n0000000000 65535 f \n" % size
-    for num in range(1, size):
-        out += (b"%010d 00000 n \n" % offsets[num]) if num in offsets else b"0000000000 65535 f \n"
-    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (size, xref)
-    return bytes(out)
-
+    return write_pdf(objs)
 
 
 def convert(tagged):

@@ -54,9 +54,10 @@ Both functions take an optional `progress=callback`, called as `callback(done, t
 
 ### Without installing: edit `run.py`
 
-In a clone of the repository, set the file names at the top of `run.py` and run `python3 run.py`.
-Plain file names are looked up next to `run.py`; full paths (for example `"~/Downloads/report.pdf"`)
-work too.
+In a clone of the repository, set `INPUT_PDF` at the top of `run.py` and run `python3 run.py`.
+Use a full path (for example `"~/Downloads/report.pdf"`, the `.pdf` can be left off) or a plain file
+name next to `run.py`. Leave `OUTPUT_DOCX` empty to write the `.docx` next to the PDF. If the file
+is not found, `run.py` suggests similarly named PDFs in that folder.
 
 ## How it works
 
@@ -155,6 +156,11 @@ Bump `__version__` in `src/p2d/__init__.py`, then push a matching tag (`v0.1.0`)
 - **JPEG 2000, JBIG2 and CCITT fax images** are skipped.
 - **Untagged PDFs:** tables without drawn lines (columns only by alignment) become text
   aligned with tab stops rather than Word tables.
+- **LaTeX documents:** words hyphenated at a line end keep their hyphen once the lines are
+  joined ("com-bining"), because a hyphenation break cannot be told apart from a real hyphen
+  ("cross-functional"). Computer Modern fonts are written as *Latin Modern*; install it
+  (free, [GUST](https://www.gust.org.pl/projects/e-foundry/latin-modern)) to see the original
+  look, otherwise Word falls back to Times New Roman.
 - **Layout differences:** Word and PDF lay text out differently, so page breaks can shift
   slightly, especially when a font used in the PDF is not installed on the computer
   opening the `.docx`.

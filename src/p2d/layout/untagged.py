@@ -40,22 +40,29 @@ class UntaggedConverter(Builder):
             imgs = sorted((i for i in pc.images if i.art is None), key=lambda i: i.y0)
             rules = [r for r in (_rule_from_line(self, ln, pi) for ln in lines) if r]
             lines = [ln for ln in lines if not _rule_from_line(self, ln, pi)]
+            drawn = _drawn_rules(self, pc, pi, tables, items, hb, ft)
+            col_right = _column_rights(lines)
             paras, cur = [], []
             for ln in lines:
                 if cur:
                     prev = cur[-1]
                     gap = ln[0].y - prev[0].y
                     pitch = max(s.size for s in prev) * 1.6
-                    starts_item = ln[0].text.strip()[:1] in BULLET_CHARS
+                    starts_item = _bullet(ln) is not None
                     if gap > pitch or gap < 0 or starts_item or abs(ln[0].x0 - prev[0].x0) > 40 \
-                            or max(s.size for s in ln) != max(s.size for s in prev):
+                            or max(s.size for s in ln) != max(s.size for s in prev) \
+                            or (_ends_short(prev, ln, _local_right(cur, ln, imgs, col_right(prev)))
+                                and not _mid_sentence(prev, ln)) \
+                            or _weight(prev) * _weight(ln) == -1 \
+                            or _tabbed(prev) or _tabbed(ln) or _run_in_label(prev, ln) \
+                            or any(prev[0].y < r.top < ln[0].y - 0.5 * ln[0].size for r in drawn):
                         paras.append(cur)
                         cur = []
                 cur.append(ln)
             if cur:
                 paras.append(cur)
             entries = [(p[0][0].y, "p", p) for p in paras] + [(i.y0, "i", i) for i in imgs] + \
-                [(t.top, "t", t) for t in tables] + [(r.top, "t", r) for r in rules]
+                [(t.top, "t", t) for t in tables] + [(r.top, "t", r) for r in rules + drawn]
             entries.sort(key=lambda e: e[0])
             for _, kind, obj in entries:
                 if kind == "t":
@@ -75,15 +82,22 @@ class UntaggedConverter(Builder):
                 style = "Normal"
                 if size >= body_size * 1.15 and len(text) < 120:
                     style = "Heading1" if size >= body_size * 1.5 else "Heading2"
-                bullet = text[:1] in BULLET_CHARS and len(text) > 2
+                bullet = _bullet(spans) if len(text) > 2 else None
                 if bullet:
-                    first = spans[0]
+                    first = next(s for s in spans if s.text.strip())
+                    bullet_x = first.ix0
                     first.text = first.text.lstrip()[1:].lstrip()
                     spans = [s for s in spans if s.text] or spans
                 p = self.para_from_spans(spans, style)
                 if p:
                     if bullet:
-                        p.num = (self.out.bullets.setdefault(text[0], len(self.out.bullets) + 1), 0)
+                        p.num = (self.out.bullets.setdefault(bullet, len(self.out.bullets) + 1), 0)
+                        if p.align == "center":  # a list item is never centered: keep it at its indent
+                            p.align, p.left, p.first = None, max(0.0, p.x0 - p.fl), 0.0
+                        # Word draws the bullet at left - hanging and the text at left: hang back to the glyph
+                        hang = p.fl + p.left - bullet_x
+                        if hang > 1 and p.first >= -1:
+                            p.first = -hang
                     blocks.append(p)
         return blocks
 
@@ -160,10 +174,23 @@ class UntaggedConverter(Builder):
         # a tab stop wherever the PDF has text after a wide gap, so columns line up
         p.tabs = _merge_tabs(p.tabs + [r.extra - fl for r in p.runs
                                        if r.kind == "tab" and isinstance(r.extra, (int, float))])
+        # short text after a long gap, ending at the right margin (a date set flush right): a right
+        # tab at the margin keeps it there whatever font Word substitutes for the PDF's. (A column
+        # value that merely runs up to the margin is longer than its gap and keeps its left tab.)
+        tab_xs = [r.extra - fl for r in p.runs if r.kind == "tab" and isinstance(r.extra, (int, float))]
+        ink = [s for s in lines[0] if s.text.strip()]
+        after = [s for s in ink if s.ix0 >= tab_xs[-1] + fl - 1] if tab_xs else []
+        before = [s for s in ink if s.ix1 <= tab_xs[-1] + fl + 1] if tab_xs else []
+        if len(lines) == 1 and after and before and p.rtab is None and abs(rights[0] - fr) < 4 \
+                and rights[0] - after[0].ix0 < after[0].ix0 - max(s.ix1 for s in before):
+            p.tabs = [t for t in p.tabs if t < tab_xs[-1] - 1]
+            p.rtab, p.rtab_leader = fr - fl, None
         width = fr - fl
         mids = [(a + b) / 2 for a, b in zip(lefts_ink, rights)]
         center = (fl + fr) / 2
-        if all(abs(m - center) < max(6, width * 0.02) for m in mids) and min(lefts_ink) - fl > 15:
+        # centered = indented on both sides; a near-full-width line is only a little off center
+        if all(abs(m - center) < max(6, width * 0.02) for m in mids) and min(lefts_ink) - fl > 15 \
+                and fr - max(rights) > 15:
             p.align, p.left, p.first, p.tabs = "center", 0.0, 0.0, []
         elif len(lines) == 1 and abs(rights[0] - fr) < 12 and lefts_ink[0] - fl > width * 0.3:
             p.align, p.left, p.first = "right", 0.0, 0.0
@@ -293,6 +320,154 @@ def _repeated_hf(pcs, pages):
     return bands
 
 
+def _ink(ln):
+    return [s for s in ln if s.text.strip()] or ln
+
+
+def _column_rights(lines):
+    """line -> right edge of its text column: where most lines starting near the same x end
+    (the page margin for one-column text, the column edge in multi-column text)."""
+    rights = [(ln[0].x0, max(s.ix1 for s in _ink(ln))) for ln in lines]
+
+    def col_right(ln):
+        vals = [r for x, r in rights if abs(x - ln[0].x0) < 40]
+        return _percentile(vals, 0.9) if vals else max(s.ix1 for s in _ink(ln))
+    return col_right
+
+
+def _local_right(cur, ln, imgs, column):
+    """How far the previous line could have run: its column's edge, or further if the paragraph's
+    own lines or the next line reach further, but no further than a picture beside the previous
+    line (text wrapping around an image)."""
+    right = max([column] + [max(s.ix1 for s in _ink(x)) for x in cur + [ln]])
+    prev = cur[-1]
+    ink_right = max(s.ix1 for s in _ink(prev))
+    top, bottom = min(s.top for s in prev), max(s.bottom for s in prev)
+    for im in imgs:
+        # text keeps wrapping for about a line past the picture's edges (its wrap margin)
+        pad = 1.5 * max(s.size for s in prev)
+        if im.page == prev[0].page and im.x0 >= ink_right - 1 and im.y0 - pad < bottom and im.y1 + pad > top:
+            right = min(right, im.x0)
+    return right
+
+
+def _first_word_end(ln):
+    """x where the line's first word ends; the word may run over several spans (some PDFs
+    draw every glyph as its own span)."""
+    ink = _ink(ln)
+    end = ink[0].ix0
+    for i, s in enumerate(ink):
+        text = s.text.lstrip() if i == 0 else s.text
+        cut = next((k for k, c in enumerate(text) if c.isspace()), None)
+        if cut is not None:
+            return end + (s.ix1 - s.ix0) * cut / max(len(text), 1)
+        end = s.ix1
+        if i + 1 < len(ink) and ink[i + 1].ix0 - s.ix1 > 0.3 * max(s.space_w, 1.0):
+            break
+    return end
+
+
+def _ends_short(prev, ln, right):
+    """The previous line stopped although the next line's first word would have fitted after it,
+    with two ems to spare: the line break was deliberate, so a new paragraph starts. (Wrapped
+    running text never does this; the ems absorb that `right` underestimates the wrap width.)"""
+    ink = _ink(ln)
+    if not ink[0].text.strip():
+        return False
+    word_w = _first_word_end(ln) - ink[0].ix0
+    last = _ink(prev)[-1]
+    return max(s.ix1 for s in _ink(prev)) + max(last.space_w, 1.0) + word_w + 2 * last.size < right
+
+
+_LABEL = re.compile(r"^[(\[]?([0-9]+(\.[0-9]+)*|[a-zA-Z]|[ivxlcdmIVXLCDM]+)[.):\]]?$")
+
+
+def _tabbed(ln):
+    """A gap inside the line far wider than spacing (a tab in Builder.runs_from_spans, and over 2.5 em,
+    which typed runs of spaces stay under): a line of columns such as 'Title <-> date', which never
+    wraps into the next line as running text does.
+    The gap after a leading list label ('53.1', '(a)', a bullet) does not count."""
+    ink = _ink(ln)
+    if len(ink) > 1 and (_LABEL.match(ink[0].text.strip()) or ink[0].text.strip() in BULLET_CHARS):
+        ink = ink[1:]
+    wide = [b.ix0 - a.ix1 for a, b in zip(ink, ink[1:]) if b.ix0 - a.ix1 > max(4 * max(a.space_w, 1.0), 2.5 * a.size, 12)]
+    # three or more near-equal gaps: a justified line stretched over few words, not columns
+    return bool(wide) and not (len(wide) >= 3 and min(wide) > 0.75 * max(wide))
+
+
+def _mid_sentence(prev, ln):
+    """The previous line stops without closing punctuation and the next goes on in lowercase:
+    one sentence, however unevenly its lines were broken."""
+    a, b = "".join(s.text for s in prev).rstrip(), "".join(s.text for s in ln).lstrip()
+    return bool(a) and b[:1].islower() and a[-1] not in ".:;!?"
+
+
+def _run_in_label(prev, ln):
+    """The line opens with a bold 'Label:' after a line that does not end in bold: a new item
+    such as 'Tech Stack: Python, ...' or 'Note: ...'."""
+    first, last = _ink(ln)[0], _ink(prev)[-1]
+    return first.font.bold and not last.font.bold and first.text.rstrip().endswith(":") and len(first.text.strip()) <= 40
+
+
+def _weight(ln):
+    """1 if the whole line is bold, -1 if none of it is, 0 if mixed. A bold line next to a plain one
+    is a heading or label line; a mixed line can be running text with an emphasized phrase."""
+    bold = [s.font.bold for s in _ink(ln)]
+    return 1 if all(bold) else -1 if not any(bold) else 0
+
+
+def _drawn_rules(conv, pc, page, tables, spans, hb, ft):
+    """Stand-alone horizontal lines drawn in the body (section underlines, separators) ->
+    bordered empty paragraphs. Table borders, text underlines and lines that meet a
+    vertical line (boxes, grids that are not tables) are left out."""
+    fl, fr = conv.out.frame(page)
+    verts = [r for r in pc.rects if r[2] - r[0] <= 2.5 and r[3] - r[1] > 2]
+    out, seen = [], []
+    for x0, y0, x1, y1, color, filled in pc.rects:
+        if y1 - y0 > 3 or x1 - x0 < 0.35 * (fr - fl):
+            continue
+        y = (y0 + y1) / 2
+        if not hb - 1 <= y <= ft + 1:
+            continue
+        if any(t.top - 2 <= y <= t.bottom + 2 and t.x0 - 2 <= x1 and x0 <= t.x1 + 2 for t in tables):
+            continue
+        if any(v[1] - 2 <= y <= v[3] + 2 and x0 - 2 <= v[0] <= x1 + 2 for v in verts):
+            continue
+        if any(s.text.strip() and s.y - 1 <= y <= s.y + 0.45 * s.size and min(s.ix1, x1) - max(s.ix0, x0) > 0
+               for s in spans):
+            continue  # underline
+        if any(abs(y - sy) < 2 and min(x1, sx1) - max(x0, sx0) > 0 for sy, sx0, sx1 in seen):
+            continue
+        seen.append((y, x0, x1))
+        r = Para([])
+        r.rule = (color or "000000", max(y1 - y0, 0.5))
+        r.top, r.bottom, r.x0, r.x1 = y0, y1, x0, x1
+        r.page0 = r.page1 = page
+        r.fl, r.fw = fl, fr - fl
+        r.left, r.right = max(0.0, x0 - fl), max(0.0, fr - x1)
+        out.append(r)
+    return out
+
+
+# also ordinary first letters/signs ("output", "-5%", "*Note"): bullets only when set apart
+_LETTER_BULLETS = set("o-–—*")
+
+
+def _bullet(spans):
+    """The bullet character a line or paragraph starts with, or None. Symbol bullets always count;
+    'o', dashes and '*' only when a space follows or they stand alone in their span."""
+    i = next((k for k, s in enumerate(spans) if s.text.strip()), None)
+    if i is None:
+        return None
+    t = spans[i].text.lstrip()
+    c = t[:1]
+    if c not in BULLET_CHARS:
+        return None
+    if c in _LETTER_BULLETS and not t[1:2].isspace() and (t[1:] or i + 1 == len(spans)):
+        return None
+    return c
+
+
 def _rule_from_line(conv, ln, page):
     """A text line made only of '_' (a typed separator) -> horizontal rule paragraph."""
     txt = "".join(s.text for s in ln).strip()
@@ -379,13 +554,25 @@ def _grid_tables(conv, spans, rects, page):
                 regions[cf(j * nc + i)].append((j, i))
         inside = [s for s in spans if s.text.strip() and xs[0] - 1 <= (s.ix0 + s.ix1) / 2 <= xs[-1] + 1
                   and ys[0] - 1 <= s.y - s.size * 0.3 <= ys[-1] + 1]
+        # text running across the grid's inner column lines: decoration over body text, not a table
+        crossing = sum(1 for s in inside if any(s.ix0 + 3 < x < s.ix1 - 3 and vline(i, min(max(
+            bisect.bisect_right(ys, s.y - s.size * 0.3) - 1, 0), nr - 1)) for i, x in enumerate(xs[1:-1], 1)))
+        if inside and crossing > max(2, 0.2 * len(inside)):
+            continue
+        # each span goes to the one cell its midpoint falls in (a merged region can be L-shaped,
+        # so testing against region bounding boxes would place a span in two cells)
+        by_region = collections.defaultdict(list)
+        for s in inside:
+            i = min(max(bisect.bisect_right(xs, (s.ix0 + s.ix1) / 2) - 1, 0), nc - 1)
+            j = min(max(bisect.bisect_right(ys, s.y - s.size * 0.3) - 1, 0), nr - 1)
+            by_region[cf(j * nc + i)].append(s)
         grid = [[None] * nc for _ in range(nr)]
         insets = []
-        for cells in regions.values():
+        for root, cells in regions.items():
             r0, c0 = min(c[0] for c in cells), min(c[1] for c in cells)
             r1, c1 = max(c[0] for c in cells), max(c[1] for c in cells)
             bx0, bx1, by0, by1 = xs[c0], xs[c1 + 1], ys[r0], ys[r1 + 1]
-            mine = [s for s in inside if bx0 <= (s.ix0 + s.ix1) / 2 <= bx1 and by0 <= s.y - s.size * 0.3 <= by1]
+            mine = by_region[root]
             insets += [s.ix0 - bx0 for s in mine]
             grid[r0][c0] = (c1 - c0 + 1, r1 - r0 + 1, mine, (bx0, bx1, by0, by1))
             for j in range(r0, r1 + 1):

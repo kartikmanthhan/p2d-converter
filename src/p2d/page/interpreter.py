@@ -24,6 +24,21 @@ def _color(comps):
     return None
 
 
+def _drop_overprints(spans):
+    """"Fake bold": the same text drawn again a fraction of a point to the side. Keep the first copy."""
+    seen = {}
+    out = []
+    for s in spans:
+        key = (s.text, round(s.size, 1), s.mcid, s.art)
+        tol = max(0.2, 0.12 * s.size)
+        near = seen.setdefault(key, [])
+        if any(abs(s.x0 - x) <= tol and abs(s.y - y) <= tol for x, y in near):
+            continue
+        near.append((s.x0, s.y))
+        out.append(s)
+    return out
+
+
 class _GS:
     __slots__ = ("ctm", "fill", "fill_n", "stroke", "stroke_n", "lw", "font", "size", "tc", "tw", "tz", "tl", "ts", "tr", "clip")
 
@@ -63,6 +78,7 @@ class Interpreter:
         self.seq = 0
         self.box = page.box
         self._run(page.contents(), page.resources, IDENT, out, [], depth=0)
+        out.spans = _drop_overprints(out.spans)
         for a in self.doc.r(page.dict, "Annots", []) or []:
             a = self.doc.resolve(a)
             if not isinstance(a, dict) or self.doc.r(a, "Subtype") != "Link":
@@ -128,43 +144,64 @@ class Interpreter:
             return mcid, art
 
         def show(items):
-            """items: list of bytes / numbers (TJ array semantics)."""
+            """items: list of bytes / numbers (TJ array semantics).
+
+            A kern before the first glyph moves where the span starts, and a kern of 1 em or more
+            ends the span and starts a new one after the gap: pdfTeX places tabular columns and
+            \\hfill-aligned text (dates flush right) with such kerns instead of separate Td moves.
+            """
             nonlocal tm
             f = gs.font
             if f is None:
                 return
             fs, th = gs.size, gs.tz
-            trm0 = mul((fs * th, 0, 0, fs, 0, gs.ts), mul(tm, gs.ctm))
-            x_start, y_start = apply(trm0, 0, 0)
-            text = []
-            adv = 0.0  # text-space units along the baseline
             space_w = (f.widths.get(32, f.dw) if not f.cid else f.dw) * f.matrix_scale * fs
+            text = []
+            adv = 0.0  # text-space units along the baseline, from the start of the current span
+            # only for upright left-to-right text: rotated text keeps one span with the kerns inside
+            m = mul(tm, gs.ctm)
+            upright = abs(m[1]) < 1e-6 and abs(m[2]) < 1e-6 and m[0] > 0 and m[3] > 0
+            glyphs = not upright
+
+            def emit():
+                s = "".join(text)
+                if not s or gs.tr == 7:
+                    return
+                trm0 = mul((fs * th, 0, 0, fs, 0, gs.ts), mul(tm, gs.ctm))
+                trm1 = mul((fs * th, 0, 0, fs, 0, gs.ts), mul(mul((1, 0, 0, 1, adv, 0), tm), gs.ctm))
+                x_start, y_start = apply(trm0, 0, 0)
+                x_end, _ = apply(trm1, 0, 0)
+                vscale = (trm0[2] ** 2 + trm0[3] ** 2) ** 0.5
+                px0, py = self._page_pt(min(x_start, x_end), y_start)
+                px1, _ = self._page_pt(max(x_start, x_end), y_start)
+                mcid, art = cur_mc()
+                out.spans.append(Span(text=s, x0=px0, x1=px1, y=py, size=round(vscale, 2), font=f,
+                                      color=gs.fill, mcid=mcid, art=art, page=self.page_index,
+                                      space_w=space_w * (vscale / fs if fs else 1), seq=self._next()))
+
             for it in items:
                 if isinstance(it, (int, float)):
-                    d = -it / 1000.0 * fs
-                    if -it > 180 and text and not text[-1].endswith(" "):
-                        text.append(" ")
-                    adv += d * th
+                    d = -it / 1000.0 * fs * th
+                    if not glyphs:
+                        tm = mul((1, 0, 0, 1, d, 0), tm)
+                    elif -it >= 1000 and upright:
+                        emit()
+                        tm = mul((1, 0, 0, 1, adv + d, 0), tm)
+                        text, adv, glyphs = [], 0.0, False
+                    else:
+                        if -it > 180 and text and not text[-1].endswith(" "):
+                            text.append(" ")
+                        adv += d
                     continue
                 if not isinstance(it, bytes):
                     continue
                 for u, w0, is_sp in f.decode(it):
+                    glyphs = True
                     adv += (w0 * fs + gs.tc + (gs.tw if is_sp else 0)) * th
                     if u:
                         text.append(u)
+            emit()
             tm = mul((1, 0, 0, 1, adv, 0), tm)
-            s = "".join(text)
-            if not s or gs.tr == 7:
-                return
-            trm1 = mul((fs * th, 0, 0, fs, 0, gs.ts), mul(tm, gs.ctm))
-            x_end, _ = apply(trm1, 0, 0)
-            vscale = (trm0[2] ** 2 + trm0[3] ** 2) ** 0.5
-            px0, py = self._page_pt(min(x_start, x_end), y_start)
-            px1, _ = self._page_pt(max(x_start, x_end), y_start)
-            mcid, art = cur_mc()
-            out.spans.append(Span(text=s, x0=px0, x1=px1, y=py, size=round(vscale, 2), font=f,
-                                  color=gs.fill, mcid=mcid, art=art, page=self.page_index,
-                                  space_w=space_w * (vscale / fs if fs else 1), seq=self._next()))
 
         def apply_clip():
             nonlocal clip_pending

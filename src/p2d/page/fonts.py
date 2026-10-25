@@ -121,7 +121,29 @@ _STYLE_WORDS = re.compile(r"(?i)(bold|italic|oblique|black|heavy|light|medium|se
                           r"regular|roman|book|condensed|narrow|it|bd|bi|mt|ps)$")
 
 
+# TeX fonts code the style in letters instead of words: CMBX10 is Computer Modern bold extended,
+# SFRM1095 an EC (cm-super) roman, LMRoman10-Bold Latin Modern. Word has none of them; Latin Modern
+# is their maintained successor, so they all map to its three families.
+_TEX_FONT = re.compile(r"^(CM[A-Z]*\d|CMU[A-Z]|(SF|EC|TC)[A-Z]{2}\d|LM(ROMAN|SANS|MONO|MATH))")
+_TEX_SANS = re.compile(r"^(CMSS|CMUSANS|SFSS|SFSX|SFSI|ECSS|ECSX|ECSI|LMSANS)")
+_TEX_MONO = re.compile(r"^(CMTT|CMITT|CMSLTT|CMTCSC|CMUTYPEWRITER|SFTT|SFIT|SFST|ECTT|ECIT|ECST|LMMONO)")
+_TEX_BOLD = re.compile(r"^(CMBX|CMB\d|CMSSBX|CMMIB|CMBSY|SFBX|SFBI|SFSX|ECBX|ECBI|ECSX)")
+
+
+def tex_font(base):
+    """TeX font name -> (Latin Modern family, bold), or None for other fonts."""
+    name = re.sub(r"^[A-Z]{6}\+", "", base or "").upper()
+    if not _TEX_FONT.match(name):
+        return None
+    family = ("Latin Modern Sans" if _TEX_SANS.match(name) else
+              "Latin Modern Mono" if _TEX_MONO.match(name) else "Latin Modern Roman")
+    return family, bool(_TEX_BOLD.match(name))
+
+
 def clean_family(base):
+    tex = tex_font(base)
+    if tex:
+        return tex[0]
     name = re.sub(r"^[A-Z]{6}\+", "", base or "")
     name = re.split(r"[,\-]", name)[0]
     for _ in range(3):
@@ -151,7 +173,7 @@ class Font:
         flags = doc.r(fd, "Flags", 0) or 0
         weight = doc.r(fd, "FontWeight", 400) or 400
         self.bold = (any(w in lower for w in ("bold", "black", "heavy", "semibold", "demi"))
-                     or weight >= 600 or bool(flags & (1 << 18)))
+                     or weight >= 600 or bool(flags & (1 << 18)) or bool((tex_font(self.basefont) or (0, 0))[1]))
         self.italic = ("italic" in lower or "oblique" in lower or bool(flags & (1 << 6))
                        or abs(float(doc.r(fd, "ItalicAngle", 0) or 0)) > 0.5)
         self.symbolic = bool(flags & 4) and not (flags & 32)

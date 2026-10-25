@@ -210,7 +210,8 @@ class _Part:
         if p.tabs or p.rtab:
             ppr.append("<w:tabs>%s%s</w:tabs>" % (
                 "".join('<w:tab w:val="left" w:pos="%d"/>' % tw(t) for t in p.tabs if not p.rtab or t < p.rtab - 6),
-                '<w:tab w:val="right" w:leader="dot" w:pos="%d"/>' % tw(p.rtab) if p.rtab else ""))
+                '<w:tab w:val="right"%s w:pos="%d"/>' % (' w:leader="%s"' % p.rtab_leader if p.rtab_leader else "",
+                                                         tw(p.rtab)) if p.rtab else ""))
         sp = '<w:spacing w:before="%d" w:after="0"' % tw(p.before)
         if p.line:
             sp += ' w:line="%d" w:lineRule="atLeast"' % tw(p.line)
@@ -391,6 +392,18 @@ def _shape_xml(path, ox, oy, cx, cy):
             '<wps:bodyPr/></wps:wsp>' % (cx, cy, cx, cy, "".join(body), fill, ln))
 
 
+# fonts the converter names that Word rarely has: the font table tells Word what to fall back to
+_FONT_FALLBACK = {"Latin Modern Roman": ("Times New Roman", "roman"), "Latin Modern Sans": ("Arial", "swiss"),
+                  "Latin Modern Mono": ("Courier New", "modern")}
+
+
+def _font_entry(name):
+    if name not in _FONT_FALLBACK:
+        return "<w:font w:name=%s/>" % quoteattr(name)
+    alt, family = _FONT_FALLBACK[name]
+    return '<w:font w:name=%s><w:altName w:val=%s/><w:family w:val="%s"/></w:font>' % (quoteattr(name), quoteattr(alt), family)
+
+
 class DocxWriter:
     def __init__(self, doc):
         self.doc = doc
@@ -485,7 +498,7 @@ class DocxWriter:
             z.writestr("word/styles.xml", _styles(doc))
             z.writestr("word/settings.xml", SETTINGS_XML)
             z.writestr("word/fontTable.xml", XML_HEAD + '<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-                       + "".join("<w:font w:name=%s/>" % quoteattr(f) for f in sorted(self.fonts)) + "</w:fonts>")
+                       + "".join(_font_entry(f) for f in sorted(self.fonts)) + "</w:fonts>")
             now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             z.writestr("docProps/core.xml", XML_HEAD + (
                 '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" '

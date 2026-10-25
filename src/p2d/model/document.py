@@ -30,7 +30,8 @@ class Para:
         self.float = False   # image paragraph positioned absolutely on the page
         self.group = None    # (box, items): picture with shapes/text boxes drawn over it
         self.rule = None     # (color, thickness): a stand-alone horizontal line
-        self.rtab = None     # right-aligned dot-leader tab position (table of contents)
+        self.rtab = None     # right-aligned tab position: table of contents, or text set flush right
+        self.rtab_leader = "dot"  # leader before the right tab (None: blank)
         self.spacer = None   # fixed-height empty paragraph (points)
         self.right = 0.0
         self.page0 = self.page1 = 0
