@@ -1,0 +1,90 @@
+"""Document model shared by the tagged and untagged converters (paragraphs, runs,
+tables, sections). Pure data: no layout decisions live here."""
+import collections
+
+
+class Run:
+    __slots__ = ("text", "fmt", "kind", "extra")
+
+    def __init__(self, text="", fmt=None, kind="t", extra=None):
+        self.text, self.fmt, self.kind, self.extra = text, fmt, kind, extra
+
+
+Fmt = collections.namedtuple("Fmt", "font size bold italic color underline vert link", defaults=(None,))
+
+
+class Para:
+    def __init__(self, runs, style="Normal"):
+        self.runs, self.style = runs, style
+        self.align = None
+        self.left = self.first = 0.0
+        self.tabs = []
+        self.before = 0.0
+        self.line = None
+        self.num = None
+        self.page_break = False
+        self.top = self.bottom = 0.0
+        self.y_first = self.y_last = None   # baselines, for baseline-to-baseline spacing
+        self.x0 = self.x1 = None
+        self.fl = self.fw = None   # frame (page text area or table cell) left edge and width
+        self.float = False   # image paragraph positioned absolutely on the page
+        self.group = None    # (box, items): picture with shapes/text boxes drawn over it
+        self.rule = None     # (color, thickness): a stand-alone horizontal line
+        self.rtab = None     # right-aligned dot-leader tab position (table of contents)
+        self.spacer = None   # fixed-height empty paragraph (points)
+        self.right = 0.0
+        self.page0 = self.page1 = 0
+
+    def text(self):
+        return "".join(r.text for r in self.runs if r.kind == "t")
+
+
+class Cell:
+    def __init__(self, blocks, span=1, vmerge=None, header=False):
+        self.blocks, self.span, self.vmerge, self.header = blocks, span, vmerge, header
+        self.shade = None
+        self.valign = None
+        self.borders = None   # per-cell edges: side -> (color, width) or None (no line)
+
+
+class Table:
+    def __init__(self, rows, widths, header_rows, indent, borders):
+        self.rows, self.widths, self.header_rows, self.indent, self.borders = rows, widths, header_rows, indent, borders
+        self.pad = 5.4
+        self.row_h = []   # minimum row heights (untagged grid tables)
+        self.gap_before = False   # write the space above the table (untagged grid tables)
+        self.border_color, self.border_w = "000000", 0.5
+        self.x0 = self.x1 = None
+        self.float = False
+        self.before = 0.0
+        self.page_break = False
+        self.top = self.bottom = 0.0
+        self.page0 = self.page1 = 0
+
+
+class Section:
+    """A run of PDF pages sharing page size, header/footer and page numbering."""
+
+    def __init__(self, start, end, w, h):
+        self.start, self.end, self.w, self.h = start, end, w, h
+        self.margins = (72.0, 72.0, 72.0, 72.0)  # top, right, bottom, left
+        self.header_dist = self.footer_dist = 36.0
+        self.header, self.footer = [], []
+        self.first_header = self.first_footer = None   # set -> different first page (titlePg)
+        self.pg_start = None                          # page-number restart value
+
+
+class Document:
+    def __init__(self):
+        self.blocks = []
+        self.sections = []
+        self.page_section = []   # page index -> section index
+        self.bullets = {}  # bullet char -> numId
+        self.normal = Fmt("Calibri", 11.0, False, False, None, False, None)
+
+    def sec(self, page):
+        return self.sections[self.page_section[min(max(page, 0), len(self.page_section) - 1)]]
+
+    def frame(self, page):
+        s = self.sec(page)
+        return s.margins[3], s.w - s.margins[1]

@@ -1,12 +1,11 @@
 """Block model -> .docx (WordprocessingML, ECMA-376). A .docx is a zip of XML parts,
-written here by hand with zipfile. No python-docx.
-"""
+written here by hand with zipfile. No python-docx."""
 import re
 import time
 import zipfile
 from xml.sax.saxutils import escape, quoteattr
 
-from model import Para, Table
+from ..model import Para, Table
 
 W_NS = ('xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
@@ -14,13 +13,23 @@ W_NS = ('xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" 
         'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
         'xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" '
         'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"')
+
+
 XML_HEAD = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+
+
 REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+
+
 CT = "application/vnd.openxmlformats-officedocument.wordprocessingml."
+
+
 _BAD_XML = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")
 
 
 _EMPTY_PPR = '<w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr>'
+
+
 _SEP = "<w:p><w:pPr>%s</w:pPr></w:p>" % _EMPTY_PPR
 
 
@@ -354,8 +363,6 @@ def _numbering(doc):
         nums.append('<w:num w:numId="%d"><w:abstractNumId w:val="%d"/></w:num>' % (num_id, num_id))
     return XML_HEAD + ('<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
                        + "".join(abstract) + "".join(nums) + "</w:numbering>")
-
-
 
 
 def _shape_xml(path, ox, oy, cx, cy):

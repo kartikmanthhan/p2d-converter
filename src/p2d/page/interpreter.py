@@ -4,84 +4,11 @@ Produces, per page, positioned text spans (tagged with their MCID / artifact typ
 image placements and painted rectangles/lines, all in top-left-origin points.
 
 ponytail: /Rotate is ignored (Word/most office exports are unrotated); shading,
-patterns and clipping are not modelled -- only what's needed for DOCX output.
-"""
-from pdf_parser import Lexer, Op, Stream, Name
-from fonts import Font
-
-IDENT = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
-
-
-def mul(m, n):
-    a, b, c, d, e, f = m
-    A, B, C, D, E, F = n
-    return (a * A + b * C, a * B + b * D, c * A + d * C, c * B + d * D,
-            e * A + f * C + E, e * B + f * D + F)
-
-
-def apply(m, x, y):
-    return x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]
-
-
-class Span:
-    __slots__ = ("text", "x0", "x1", "y", "size", "font", "color", "mcid", "art", "page", "underline", "space_w", "seq")
-
-    def __init__(self, **kw):
-        for k, v in kw.items():
-            setattr(self, k, v)
-        self.underline = False
-
-    @property
-    def ix0(self):  # ink extent: leading/trailing spaces excluded
-        return self.x0 + (len(self.text) - len(self.text.lstrip())) * self.space_w
-
-    @property
-    def ix1(self):
-        return max(self.ix0, self.x1 - (len(self.text) - len(self.text.rstrip())) * self.space_w)
-
-    @property
-    def top(self):
-        return self.y - self.size * 0.8
-
-    @property
-    def bottom(self):
-        return self.y + self.size * 0.25
-
-    def __repr__(self):
-        return f"Span({self.text!r} @{self.x0:.0f},{self.y:.0f} mcid={self.mcid} art={self.art})"
-
-
-class ImagePlacement:
-    __slots__ = ("x0", "y0", "x1", "y1", "stream", "inline", "mcid", "art", "page", "clip", "seq")
-
-    def __init__(self, **kw):
-        for k, v in kw.items():
-            setattr(self, k, v)
-
-    ix0 = property(lambda self: self.x0)
-    ix1 = property(lambda self: self.x1)
-
-    def __repr__(self):
-        return f"Image({self.x0:.0f},{self.y0:.0f}-{self.x1:.0f},{self.y1:.0f} mcid={self.mcid})"
-
-
-class PathItem:
-    """A painted vector path in page points: segs = [("m", x, y) | ("l", x, y) | ("c", x1, y1, x2, y2, x, y) | ("h",)]."""
-    __slots__ = ("segs", "x0", "y0", "x1", "y1", "fill", "stroke", "lw", "art", "seq")
-
-    def __init__(self, **kw):
-        for k, v in kw.items():
-            setattr(self, k, v)
-
-
-class PageContent:
-    def __init__(self, page):
-        self.page = page
-        self.spans = []
-        self.images = []
-        self.rects = []   # (x0, y0, x1, y1, color, filled)
-        self.paths = []   # PathItem, for re-drawing shapes over pictures
-        self.links = []   # (x0, y0, x1, y1, uri) from /Link annotations (§12.5.6.5)
+patterns and clipping are not modelled -- only what's needed for DOCX output."""
+from ..pdf import Lexer, Name, Op, Stream
+from .fonts import Font
+from .items import ImagePlacement, PageContent, PathItem, Span
+from .matrix import IDENT, apply, mul
 
 
 def _color(comps):
