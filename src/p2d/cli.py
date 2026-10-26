@@ -8,6 +8,7 @@ from . import __version__
 from .converter import build_document
 from .docx import DocxWriter
 from .pdf import PDFError
+from .pdf.speedups import _c
 
 
 def _progress(i, n):
@@ -17,11 +18,12 @@ def _progress(i, n):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        prog="p2d", description="Convert a PDF to an editable Word document (.docx). Pure Python, no dependencies.")
+        prog="p2d", description="Convert a PDF to an editable Word document (.docx). No dependencies.")
     ap.add_argument("input", type=Path, help="PDF file to convert")
     ap.add_argument("output", type=Path, nargs="?", help="where to write the .docx (default: next to the PDF)")
     ap.add_argument("-q", "--quiet", action="store_true", help="no progress output")
-    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    speed = "compiled image codecs" if _c else "pure-Python image codecs"
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__} ({speed})")
     a = ap.parse_args(argv)
 
     src = a.input

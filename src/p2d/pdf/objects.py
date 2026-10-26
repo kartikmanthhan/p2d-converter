@@ -31,10 +31,10 @@ class Ref:
 
 
 class Stream:
-    __slots__ = ("dict", "raw", "_decoded")
+    __slots__ = ("dict", "raw", "_decoded", "_image")
 
     def __init__(self, d, raw):
-        self.dict, self.raw, self._decoded = d, raw, None
+        self.dict, self.raw, self._decoded, self._image = d, raw, None, None
 
     def get(self, k, default=None):
         return self.dict.get(k, default)

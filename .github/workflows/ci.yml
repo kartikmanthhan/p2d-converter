@@ -17,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        python: ["3.12", "3.13","3.14"]
+        python: ["3.9", "3.12", "3.13", "3.14"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -25,7 +25,14 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install . pytest
-      - run: python -m pytest
+      # the C speedups are optional when installing, so make sure they really built here
+      - run: python -c "import p2d._speedups"
+      - name: Tests with the compiled image codecs
+        run: python -m pytest
+      - name: Tests with the pure-Python image codecs
+        run: python -m pytest
+        env:
+          P2D_PURE_PYTHON: "1"
       - run: p2d --version
 
   build:

@@ -3,9 +3,9 @@
 Convert PDF files into editable Word documents (`.docx`) that keep the original structure:
 headings, paragraphs, lists, tables, images, headers, footers and links.
 
-The converter is written in pure Python using only the standard library. It reads the PDF
-format directly, following the PDF 1.7 specification (ISO 32000-1), and writes the Word file
-itself, so no other packages or external programs are needed.
+The converter needs nothing but Python and its standard library. It reads the PDF format
+directly, following the PDF 1.7 specification (ISO 32000-1), decodes the images itself and writes
+the Word file itself, so no other packages or external programs are needed.
 
 ## Installation
 
@@ -21,6 +21,12 @@ To install from a copy of the source code instead:
 cd p2d-converter
 pip install .
 ```
+
+The image decoders (JPEG 2000, JBIG2 and JPEG) have an optional compiled part that makes them
+many times faster. The packages on PyPI include it ready-built for Windows, macOS and Linux;
+installing from source builds it when a C compiler is available. Without it, everything still
+works in pure Python, only documents with many JPEG 2000 or JBIG2 images convert more slowly.
+`p2d --version` shows which one is in use.
 
 ### Running it
 
@@ -82,9 +88,9 @@ The right strategy is chosen automatically for every file.
 
 ### Images and graphics
 
-- JPEG and lossless images, in grey, RGB, CMYK and palette colour
-- Transparency (soft masks, stencil masks and colour-key masks)
-- Black-and-white fax-compressed scans (CCITT Group 3 and Group 4)
+- JPEG, JPEG 2000 and lossless images, in grey, RGB, CMYK and palette colour
+- Transparency (soft masks, stencil masks and colour-key masks), also on JPEG pictures
+- Black-and-white scans compressed as fax (CCITT Group 3 and Group 4) or JBIG2
 - Layered scans, where text, stamps and signatures sit on separate layers over a background
 - Cropping, positioning, rotation and mirroring as on the page
 - Shapes, callouts and text drawn over a picture, kept together with it
@@ -102,7 +108,9 @@ The right strategy is chosen automatically for every file.
 - **Encrypted PDFs** cannot be converted; the converter stops with an error message.
 - **Scanned documents** are converted as pictures. There is no text recognition (OCR), so the
   text in a scan is not editable.
-- **JPEG 2000 and JBIG2 images** are left out. JPEG images keep no transparency.
+- **Images:** a few rare image encodings are left out: JBIG2 with Huffman coding or halftone
+  regions, arithmetic-coded or 12-bit JPEG, and JPEG 2000 with progression order changes. Spot
+  colours (Separation, DeviceN) and Lab colours are approximated.
 - **Rotated content:** pictures drawn at an angle other than a quarter turn are placed upright,
   and text printed sideways on a page that is not itself rotated is not turned back.
 - **Tables without drawn lines** in untagged PDFs become text aligned with tab stops rather

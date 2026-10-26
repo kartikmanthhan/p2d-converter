@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "p2d-converter"
 dynamic = ["version"]
-description = "Convert PDF files to editable Word documents (.docx). Pure Python, no dependencies."
+description = "Convert PDF files to editable Word documents (.docx). No dependencies; optional compiled speedups."
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"

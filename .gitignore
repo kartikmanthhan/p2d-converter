@@ -7,6 +7,10 @@
 __pycache__/
 *.pyc
 
+# compiled speedups (built by pip install / setup.py)
+*.so
+*.pyd
+
 # IDE settings
 .idea/
 
