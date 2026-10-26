@@ -4,7 +4,7 @@ import collections
 import re
 
 from ..model import Cell, Para, Table
-from .common import _inked
+from .common import _inked, _size
 from .roles import INLINE_TAGS
 
 
@@ -258,9 +258,14 @@ class TablesMixin:
                 blocks.pop()
             while len(blocks) > 1 and not _inked(blocks[0]):
                 blocks.pop(0)
-            for b in blocks:
+            if len({b.page0 for b in blocks}) == 1:   # in the cell's order down the page (a figure Word
+                blocks.sort(key=lambda b: b.top)        # tags after a paragraph may sit inside it)
+            prev = None
+            for b in blocks:   # keep the PDF's blank space between a cell's paragraphs (more than line spacing)
                 if isinstance(b, Para):
-                    b.before = 0.0
+                    gap = b.top - prev.bottom if prev is not None and prev.page1 == b.page0 else 0.0
+                    b.before = min(gap, 72.0) if gap > 0.5 * _size(b) else 0.0
+                    prev = b
             out_rows[r][c] = Cell(blocks, cs, "restart" if rs > 1 else None, rows[r][0])
             out_rows[r][c].shade = self._shade(items, bounds[c], bounds[min(c + cs, ncols)])
             for dr in range(1, rs):
@@ -270,7 +275,20 @@ class TablesMixin:
                 for dr in range(rs):
                     if r + dr < nrows:
                         out_rows[r + dr][c + dc] = "skip"
-        self._cell_borders(out_rows, placed, bounds, ncols, nrows)
+        # an empty cell has no text to look under: probe its middle, level with its row's text
+        row_text = {}
+        for p in placed:
+            s = next((i for i in p[6] if hasattr(i, "text") and i.text.strip()), None)
+            if s is not None and p[3] == 1:
+                row_text.setdefault(p[0], s)
+        for p in placed:
+            cell, s = out_rows[p[0]][p[1]], row_text.get(p[0])
+            if isinstance(cell, Cell) and cell.shade is None and s is not None and \
+                    not any(hasattr(i, "text") and i.text.strip() for i in p[6]):
+                x0, x1 = bounds[p[1]], bounds[min(p[1] + p[2], ncols)]
+                cell.shade = self._shade_at(s.page, (x0 + x1) / 2, s.y - s.size * 0.3, x0, x1)
+        row_h = self._cell_borders(out_rows, placed, bounds, ncols, nrows)
+        self._valign(out_rows, placed)
         final_rows = []
         for row in out_rows:
             cells = []
@@ -289,6 +307,7 @@ class TablesMixin:
             header_rows = 0
         t = Table(final_rows, widths, header_rows, max(0.0, bounds[0] - self.out.frame(first_page)[0]), borders)
         t.pad = pad
+        t.row_h = row_h or []
         t.page_left = self.out.frame(first_page)[0]
         t.border_color, t.border_w = self._border_style
         first_ink = [i for i in all_items if i.page == first_page and (not hasattr(i, "text") or i.text.strip())]
@@ -373,12 +392,18 @@ class TablesMixin:
             txt = [i for i in p[6] if hasattr(i, "text") and i.text.strip()]
             if not txt or p[3] != 1:
                 continue
+            if p[0] == nrows - 1:   # Word files the text after a table under its last cell: stop at the first wide gap
+                txt.sort(key=lambda i: (i.page, i.top))
+                for k in range(1, len(txt)):
+                    if txt[k].page != txt[k - 1].page or txt[k].top - max(i.bottom for i in txt[:k]) > max(18.0, 1.5 * txt[k].size):
+                        txt = txt[:k]
+                        break
             pg = min(i.page for i in txt)
             t, b = min(i.top for i in txt if i.page == pg), max(i.bottom for i in txt if i.page == pg)
             o = band.get(p[0])
             band[p[0]] = (pg, t, b) if o is None or (pg, t) < (o[0], o[1]) else (o[0], o[1], max(o[2], b) if o[0] == pg else o[2])
         if not band:
-            return
+            return None
         rules = {}
 
         def page_rules(pg):
@@ -396,20 +421,36 @@ class TablesMixin:
                 rules[pg] = (H, V)
             return rules[pg]
 
+        # Word paints each cell's white background as thin strips hugging the black rule between
+        # rows: where a dark rule runs along an edge, the white strips beside it are not the border
+        dark = lambda color: (color or "000000") != "FFFFFF"
+
+        def hlines(pg, ylo, yhi, x0, x1):   # rules along the cell's width, top to bottom
+            f = sorted((y, min(b, x1) - max(a, x0), color, w) for y, a, b, color, w in page_rules(pg)[0]
+                       if ylo - 1 <= y <= yhi + 1 and min(b, x1) - max(a, x0) >= 0.6 * (x1 - x0))
+            return [r for r in f if dark(r[2]) or not any(dark(o[2]) and abs(o[0] - r[0]) <= 1.5 for o in f)]
+
         def hline(pg, ylo, yhi, x0, x1):
             best = None
             for y, a, b, color, w in page_rules(pg)[0]:
                 if ylo - 1 <= y <= yhi + 1:
                     cover = min(b, x1) - max(a, x0)
-                    if cover >= 0.6 * (x1 - x0) and (best is None or cover > best[0]):
-                        best = (cover, color, w)
+                    if cover >= 0.6 * (x1 - x0) and (best is None or (dark(color), cover) > best[0]):
+                        best = ((dark(color), cover), color, w)
             return best[1:] if best else None
+
+        def gap(pg, ylo, yhi, x0, x1):
+            """(top, bottom) rules of an empty row filling the gap ylo..yhi; one rule -> top only."""
+            f = hlines(pg, ylo, yhi, x0, x1)
+            if not f:
+                return None, None
+            return f[0][2:], (f[-1][2:] if f[-1][0] - f[0][0] > 1.5 else None)
 
         def vline(pg, x, ytop, ybot):
             near = [(a, b, color, w) for vx, a, b, color, w in page_rules(pg)[1] if abs(vx - x) < 3.5]
             cover = sum(max(0.0, min(b, ybot) - max(a, ytop)) for a, b, _, _ in near)
             if near and cover >= 0.5 * max(ybot - ytop, 1):
-                _, _, color, w = max(near, key=lambda n: min(n[1], ybot) - max(n[0], ytop))
+                _, _, color, w = max(near, key=lambda n: (dark(n[2]), min(n[1], ybot) - max(n[0], ytop)))
                 return (color, w)
             return None
 
@@ -422,6 +463,7 @@ class TablesMixin:
                 return (above[0], above[2] + 1, below[1] - 1)
             return None
 
+        inner, at_break = [], []   # row boundaries inside a page: ruled?; edges drawn at a page break
         for p in placed:
             r, c, cs, rs = p[0], p[1], p[2], p[3]
             first, last = row_band(r), row_band(r + rs - 1)
@@ -440,6 +482,15 @@ class TablesMixin:
                 "left": vline(first[0], x0, first[1], first[2]) if first[0] == last[0] else vline(first[0], x0, first[1], first[2]),
                 "right": vline(first[0], x1, first[1], first[2]),
             }
+            # an empty row between two rows: its gap holds its top and bottom rules, so the
+            # neighbours take the first / last rule of that gap, not whatever sits in a sliver
+            if r not in band and rs == 1:
+                edges["top"], edges["bottom"] = gap(first[0], first[1], first[2], x0, x1)
+            if nxt and nxt[0] == last[0] and r + rs not in band:
+                edges["bottom"] = gap(last[0], nxt[1], nxt[2], x0, x1)[0] or edges["bottom"]
+            if prev and prev[0] == first[0] and r - 1 not in band:
+                g = gap(first[0], prev[1], prev[2], x0, x1)
+                edges["top"] = g[1] if g[0] else edges["top"]
             # merged rows: restart cell takes top/sides, the last row's cell takes the bottom
             cell.borders = {k: v for k, v in edges.items() if k != "bottom" or rs == 1}
             for k in range(1, rs):
@@ -448,6 +499,20 @@ class TablesMixin:
                     cont.borders = {"left": edges["left"], "right": edges["right"]}
                     if k == rs - 1:
                         cont.borders["bottom"] = edges["bottom"]
+            holder = cell.borders if rs == 1 else (out_rows[r + rs - 1][c].borders
+                                                   if isinstance(out_rows[r + rs - 1][c], Cell) else {})
+            if nxt and nxt[0] == last[0] and r + rs in band and r in band:
+                inner.append(bool(edges["bottom"]))
+            elif nxt and nxt[0] != last[0]:
+                at_break.append((holder, "bottom"))
+            if prev and prev[0] != first[0]:
+                at_break.append((cell.borders, "top"))
+        # Word closes a table at the foot of each page and reopens it on the next; in a table
+        # with no lines between its rows those are page-break artefacts, not borders
+        if inner and sum(inner) < 0.5 * len(inner):
+            for d, k in at_break:
+                d.pop(k, None)
+        row_h = self._row_heights(page_rules, band, row_band, bounds, nrows)
         # rows without text take the sides of the cell above; the table's last row also
         # takes over the closing line underneath it
         for r in range(nrows):
@@ -465,6 +530,62 @@ class TablesMixin:
                                     x0, x1 = bounds[c], bounds[min(c + cell.span, ncols)]
                                     cell.borders["bottom"] = hline(ref[0], ref[2], ref[2] + 60, x0, x1)
 
+        return row_h
+
+    @staticmethod
+    def _valign(out_rows, placed):
+        """A cell whose text sits in the middle (or at the foot) of a taller row, as a label beside
+        a value running over several lines, is aligned that way in Word too."""
+        ext = {}
+        for p in placed:
+            txt = [i for i in p[6] if hasattr(i, "text") and i.text.strip()]
+            if txt and p[3] == 1 and len({i.page for i in txt}) == 1:
+                ext[id(p)] = (min(i.top for i in txt), max(i.bottom for i in txt))
+        rows = {}
+        for p in placed:
+            if id(p) in ext:
+                t, b = ext[id(p)]
+                rt, rb = rows.get(p[0], (t, b))
+                rows[p[0]] = (min(rt, t), max(rb, b))
+        for p in placed:
+            cell = out_rows[p[0]][p[1]]
+            if id(p) not in ext or not isinstance(cell, Cell):
+                continue
+            (t, b), (rt, rb) = ext[id(p)], rows[p[0]]
+            if b - t < 0.7 * (rb - rt) and t - rt > 4:
+                if abs((t + b) / 2 - (rt + rb) / 2) < 3:
+                    cell.valign = "center"
+                elif rb - b < 3:
+                    cell.valign = "bottom"
+
+    @staticmethod
+    def _row_heights(page_rules, band, row_band, bounds, nrows):
+        """Each row's height as drawn: from the rule above its text to the rule below it (the
+        PDF's cell padding), for rows with both rules on one page; else 0 (Word sizes the row)."""
+        x0, x1 = bounds[0], bounds[-1]
+
+        def rule_ys(pg, ylo, yhi):   # dark rules across part of the table between ylo and yhi
+            return sorted(y for y, a, b, color, w in page_rules(pg)[0] if ylo - 1 <= y <= yhi + 1
+                          and min(b, x1) - max(a, x0) >= 20 and (color or "000000") != "FFFFFF")
+        heights = []
+        for r in range(nrows):
+            cur, prev, nxt = row_band(r), row_band(r - 1) if r else None, row_band(r + 1) if r + 1 < nrows else None
+            h = 0.0
+            if cur is not None:
+                pg = cur[0]
+                if r not in band:   # an empty row: the first and last rule of its gap
+                    ys = rule_ys(pg, cur[1], cur[2])
+                    h = ys[-1] - ys[0] if len(ys) > 1 else 0.0
+                elif nxt is None or nxt[0] == pg:   # last on its page: it may go on on the next one
+                    above = rule_ys(pg, prev[2] if prev and prev[0] == pg else cur[1] - 25, cur[1])
+                    below = rule_ys(pg, cur[2], nxt[1] if nxt and nxt[0] == pg else cur[2] + 25)
+                    if above and below:
+                        h = below[0] - above[-1]
+                    elif nxt is not None and r + 1 in band:   # no lines between the rows: their pitch
+                        h = nxt[1] - cur[1]
+            heights.append(round(h, 1) if h > 4 else 0.0)
+        return heights if any(heights) else None
+
     def _header_repeats(self, head_sigs, first_page, last_page):
         """Did the source repeat the header rows on the table's continuation page?
         (Word draws repeated header rows as untagged artifacts.)"""
@@ -480,9 +601,12 @@ class TablesMixin:
         s = next((i for i in items if hasattr(i, "text") and i.text.strip()), None)
         if s is None:
             return None
+        return self._shade_at(s.page, s.x0 + 0.5, s.y - s.size * 0.3, x0, x1)
+
+    def _shade_at(self, page, px, py, x0, x1):
+        """Fill colour of the smallest painted rectangle (not white) under point px, py."""
         best = None
-        px, py = s.x0 + 0.5, s.y - s.size * 0.3
-        for rx0, ry0, rx1, ry1, color, filled in self.pc[s.page].rects:
+        for rx0, ry0, rx1, ry1, color, filled in self.pc[page].rects:
             if not filled or not color or color == "FFFFFF" or rx1 - rx0 < 4 or ry1 - ry0 < 4:
                 continue
             if rx0 <= px <= rx1 and ry0 <= py <= ry1 and rx1 - rx0 <= (x1 - x0) * 3 + 10:
@@ -525,3 +649,66 @@ class TablesMixin:
             sides |= {"top", "bottom"}   # boxed grid; the closing rule may sit on a later page
         self._border_style = style.most_common(1)[0][0] if style else ("000000", 0.5)
         return sides
+
+
+def _cell_text(c):
+    return "".join(b.text() for b in c.blocks if isinstance(b, Para)).strip() if isinstance(c, Cell) else ""
+
+
+def _join_split_tables(blocks):
+    """Word tags a table that runs over a page break as two tables, one per page, closing the
+    first at the page foot and splitting the row that straddles the break. Join them back."""
+    out = []
+    for b in blocks:
+        a = out[-1] if out else None
+        if not (isinstance(a, Table) and isinstance(b, Table) and not a.float and not b.float
+                and b.page0 == a.page1 + 1 and a.rows and b.rows and len(a.widths) == len(b.widths)
+                and all(abs(x - y) < 2 for x, y in zip(a.widths, b.widths)) and abs(a.indent - b.indent) < 2):
+            out.append(b)
+            continue
+        # header rows Word repeated on the new page (tagged as header or not): drop them and
+        # let Word repeat them instead
+        k = 0
+        while k < min(3, len(b.rows) - 1, len(a.rows) - 1) and any(map(_cell_text, b.rows[k])) and \
+                list(map(_cell_text, b.rows[k])) == list(map(_cell_text, a.rows[k])):
+            k += 1
+        rows = b.rows[k:]
+        a.header_rows = max(a.header_rows, k)
+        last, nxt = a.rows[-1], rows[0] if rows else None
+        lined = sum(bool((c.borders or {}).get("bottom")) for r in a.rows[:-1] for c in r) >= \
+            0.5 * sum(len(r) for r in a.rows[:-1]) if len(a.rows) > 1 else True
+        if nxt is not None and not lined:   # no lines between rows: the break's lines are not borders
+            for c in last:
+                (c.borders or {}).pop("bottom", None)
+            for c in nxt:
+                (c.borders or {}).pop("top", None)
+        if nxt is not None and [c.span for c in last] == [c.span for c in nxt] and \
+                not any(c.vmerge for c in last + nxt) and _cell_text(last[0]) and not _cell_text(nxt[0]) \
+                and any(map(_cell_text, nxt)):   # second half of the row the break split
+            for ca, cb in zip(last, nxt):
+                ca.blocks = [x for x in ca.blocks if _inked(x)] + [x for x in cb.blocks if _inked(x)] or ca.blocks[:1]
+                if ca.borders is not None and cb.borders is not None:
+                    ca.borders["bottom"] = cb.borders.get("bottom")
+            rows = rows[1:]
+        n = len(a.rows)
+        a.rows = a.rows + rows
+        if a.row_h or b.row_h:
+            a.row_h = (a.row_h + [0] * n)[:n] + b.row_h[len(b.rows) - len(rows):]
+        a.page1, a.bottom = b.page1, b.bottom
+    return out
+
+
+def _drop_inner_blanks(blocks):
+    """Empty paragraphs lying inside a table's area on the page (blank lines Word tags beside the
+    rows of a table that runs over a page break) would push the text after the table down."""
+    out, t = [], None   # t: the last table, while only empty paragraphs have followed it
+    for b in blocks:
+        if isinstance(b, Table):
+            t = b
+        elif t is not None and isinstance(b, Para) and not _inked(b):
+            if b.page0 == t.page1 and b.bottom <= t.bottom + 6 and (t.page0 < b.page0 or b.top >= t.top - 2):
+                continue
+        else:
+            t = None
+        out.append(b)
+    return out

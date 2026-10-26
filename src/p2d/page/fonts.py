@@ -218,7 +218,15 @@ class Font:
             names = truetype_names(doc.stream_data(ff)) if isinstance(ff, Stream) else None
             if names:
                 self.family = clean_family(names[0].replace(" ", ""))
-                lower = (names[0] + " " + names[1]).lower()
+                # the style name is localised in some fonts ("Gras", "Fett", "Negrita", "Kursiv"...)
+                style = names[1].lower()
+                for words, en in ((("gras", "fett", "negrita", "grassetto", "negrito", "vet", "pogrubiony",
+                                    "tučné", "félkövér", "lihavoitu", "fed", "halvfet"), "bold"),
+                                  (("italique", "kursiv", "cursiva", "corsivo", "itálico", "cursief", "kursywa",
+                                    "dőlt"), "italic")):
+                    if any(w in style.split() for w in words):
+                        style += " " + en
+                lower = (names[0] + " " + style).lower()
         flags = doc.r(fd, "Flags", 0) or 0
         weight = doc.r(fd, "FontWeight", 400) or 400
         self.bold = (any(w in lower for w in ("bold", "black", "heavy", "semibold", "demi"))

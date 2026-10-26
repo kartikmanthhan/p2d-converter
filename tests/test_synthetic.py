@@ -24,8 +24,8 @@ CONTENT = b"""
 """
 
 
-def build_pdf(tagged=True):
-    stream = zlib.compress(CONTENT)
+def build_pdf(tagged=True, b2=b"B2"):
+    stream = zlib.compress(CONTENT.replace(b"(B2)", b"(%s)" % b2))
     img = bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0])
     objs = {
         1: b"<< /Type /Catalog /Pages 2 0 R" + (b" /StructTreeRoot 10 0 R /MarkInfo << /Marked true >>" if tagged else b"") + b" >>",
@@ -82,6 +82,7 @@ def test_ruled_table(tagged_parts):
     assert doc.count("<w:tbl>") == 1 and doc.count("<w:tc>") == 4, "2x2 table"
     assert all(c in doc for c in (">A1<", ">B1<", ">A2<", ">B2<")), "table cell text"
     assert doc.count("<w:tcBorders>") == 4 and 'w:val="nil"' not in doc, "ruled grid -> every cell edge drawn"
+    assert doc.count('<w:trHeight w:val="600" w:hRule="atLeast"/>') == 2, "rows as tall as drawn (30pt between rules)"
 
 
 def test_figure_image(tagged_parts):
