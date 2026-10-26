@@ -26,6 +26,7 @@ def kernels(request, monkeypatch):
         monkeypatch.setattr(jpx, "to_samples", _c.to_samples)
         monkeypatch.setattr(jpx, "inverse_mct", _c.inverse_mct)
         monkeypatch.setattr(jpeg, "jpeg_frame", _c.jpeg_frame)
+        monkeypatch.setattr(jpeg, "jpeg_encode_scan", _c.jpeg_encode_scan)
     else:
         monkeypatch.setattr(jbig2, "MQ", jbig2._PyMQ)
         monkeypatch.setattr(jpx, "t1_block", jpx._t1_block)
@@ -33,6 +34,7 @@ def kernels(request, monkeypatch):
         monkeypatch.setattr(jpx, "to_samples", jpx._to_samples)
         monkeypatch.setattr(jpx, "inverse_mct", jpx._inverse_mct)
         monkeypatch.setattr(jpeg, "jpeg_frame", jpeg._jpeg_frame)
+        monkeypatch.setattr(jpeg, "jpeg_encode_scan", jpeg._jpeg_encode_scan)
     return request.param
 
 
@@ -218,20 +220,24 @@ def test_jpeg_with_a_soft_mask_becomes_a_transparent_png():
     assert ext == "png" and color_type == 6 and rows[3::4] == mask[1]
 
 
-def test_inverted_gray_jpeg():
+def test_inverted_gray_jpeg_is_reencoded():
     doc, im = jpeg_image("gray-baseline.jpg", b"/Decode [1 0]")
-    color_type, _, _, rows = png_info(image_data(doc, im)[1])
-    assert color_type == 0 and max(abs(255 - a - b) for a, b in zip(rows, plane(1))) <= 3
+    ext, data = image_data(doc, im)
+    w, h, nc, samples = jpeg.jpeg_decode(data)
+    assert ext == "jpeg" and (w, h, nc) == (W, H, 1)
+    assert max(abs(255 - a - b) for a, b in zip(samples, plane(1))) <= 8
 
 
 def test_cmyk_jpeg_becomes_rgb():
     # Adobe-style inverted CMYK, as Photoshop and ImageIO write it, with the Decode array PDF needs for it:
     # cyan on the left, black on the right
+    # (re-encoded as an RGB JPEG, so Word shows it the same way every PDF viewer does)
     doc, im = jpeg_image("cmyk-adobe.jpg", b"/Decode [1 0 1 0 1 0 1 0]")
-    color_type, _, _, rows = png_info(image_data(doc, im)[1])
-    assert color_type == 2
+    ext, data = image_data(doc, im)
+    w, h, nc, rows = jpeg.jpeg_decode(data)
+    assert ext == "jpeg" and nc == 3
     left, right = rows[0:3], rows[13 * 3:14 * 3]
-    assert max(left[0], abs(left[1] - 255), abs(left[2] - 255)) <= 8 and max(right) <= 8
+    assert max(left[0], abs(left[1] - 255), abs(left[2] - 255)) <= 12 and max(right) <= 12
 
 
 def damaged(data, rnd, count):
@@ -272,3 +278,13 @@ def test_cmyk_conversion_matches_in_c():
     from p2d.model.images import _py_cmyk_to_rgb
     data = bytes(random.Random(5).randrange(256) for _ in range(4 * 999 + 3))
     assert _c.cmyk_to_rgb(data) == _py_cmyk_to_rgb(data)
+
+
+def test_jpeg_encoder_round_trip(kernels):
+    rgb = bytes(v for y in range(H) for x in range(W) for v in source(x, y))
+    for ncomp, samples in ((1, plane(1)), (3, rgb)):
+        data = jpeg.jpeg_encode(W, H, ncomp, samples, 95)
+        w, h, nc, decoded = jpeg.jpeg_decode(data)
+        assert (w, h, nc) == (W, H, ncomp)
+        # the test picture has pixel-level detail, which 4:2:0 chroma can't keep exactly
+        assert mean_diff(decoded, samples) < (2 if ncomp == 1 else 7)

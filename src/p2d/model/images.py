@@ -6,7 +6,7 @@ import zlib
 from ..pdf import Stream, decode_filters
 from ..pdf.ccitt import ccitt_decode
 from ..pdf.jbig2 import jbig2_decode
-from ..pdf.jpeg import jpeg_decode
+from ..pdf.jpeg import jpeg_decode, jpeg_encode
 from ..pdf.jpx import jpx_decode
 from ..pdf.speedups import _c
 
@@ -206,6 +206,8 @@ def _is(filters, name):
     return filters == name or isinstance(filters, list) and name in filters
 
 
+JPEG_QUALITY = 90  # for JPEGs re-encoded after their colours were converted
+
 _INLINE_ABBR = {"W": "Width", "H": "Height", "BPC": "BitsPerComponent", "CS": "ColorSpace", "F": "Filter",
                 "DP": "DecodeParms", "D": "Decode", "IM": "ImageMask", "I": "Interpolate"}
 
@@ -264,6 +266,9 @@ def _image_data(doc, stream, inline, fill):
         if pixels is None:
             return "jpeg", data
         data, img_filter = pixels, None
+        was_jpeg = True
+    else:
+        was_jpeg = False
     if img_filter:
         return None
     decode = None if jpx else r("Decode")  # JPX ignores Decode
@@ -367,5 +372,8 @@ def _image_data(doc, stream, inline, fill):
     if ncomp == 4:
         data, ncomp = _cmyk_to_rgb(data), 3
         row_bytes = w * 3
+    if was_jpeg and bpc == 8:
+        # a photo decoded only to fix its colours goes back into a JPEG: as a PNG it would be several times larger
+        return "jpeg", jpeg_encode(w, h, ncomp, data, JPEG_QUALITY)
     color_type = 0 if ncomp == 1 else 2
     return "png", _png(w, h, color_type, bpc, data, row_bytes)

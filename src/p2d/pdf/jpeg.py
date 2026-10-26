@@ -422,4 +422,178 @@ def _jpeg_frame(width, height, comps, scans, transform):
     return bytes(out)
 
 
+# ---------------------------------------------------------------- baseline encoder (T.81 Annex K tables)
+
+_Q_LUMA = (16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56,
+           14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
+           49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99)
+_Q_CHROMA = (17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99,
+             47, 66, 99, 99, 99, 99, 99, 99) + (99,) * 32
+_AC_VALUES = bytes.fromhex(
+    "01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a34"
+    "35363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a9293949596"
+    "9798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1"
+    "f2f3f4f5f6f7f8f9fa")
+_AC_VALUES_CHROMA = bytes.fromhex(
+    "0001020311040521" "3106124151076171" "1322328108144291" "a1b1c109233352f0" "156272d10a162434"
+    "e125f11718191a26" "2728292a35363738" "393a434445464748" "494a535455565758" "595a636465666768"
+    "696a737475767778" "797a828384858687" "88898a9293949596" "9798999aa2a3a4a5" "a6a7a8a9aab2b3b4"
+    "b5b6b7b8b9bac2c3" "c4c5c6c7c8c9cad2" "d3d4d5d6d7d8d9da" "e2e3e4e5e6e7e8e9" "eaf2f3f4f5f6f7f8"
+    "f9fa")
+# (DC counts, DC values, AC counts, AC values) for luma and chroma
+_HUFFMAN = (((0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0), bytes(range(12)),
+             (0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7D), _AC_VALUES),
+            ((0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0), bytes(range(12)),
+             (0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77), _AC_VALUES_CHROMA))
+
+
+def _codes(counts, values):
+    """Canonical Huffman codes (C.2): -> (codes, lengths) indexed by value."""
+    codes, lengths = [0] * 256, [0] * 256
+    code = k = 0
+    for length in range(1, 17):
+        for _ in range(counts[length - 1]):
+            codes[values[k]], lengths[values[k]] = code, length
+            code += 1
+            k += 1
+        code <<= 1
+    return tuple(codes), tuple(lengths)
+
+
+def _scaled(table, quality):
+    """IJG quality scaling of a quantisation table."""
+    scale = 5000 // quality if quality < 50 else 200 - 2 * quality
+    return tuple(min(255, max(1, (v * scale + 50) // 100)) for v in table)
+
+
+def jpeg_encode(width, height, ncomp, samples, quality=90):
+    """Interleaved 8-bit gray (ncomp 1) or RGB (ncomp 3) samples -> a baseline JFIF JPEG.
+
+    Colour is stored as YCbCr with 2x2 subsampled chroma, as most JPEG writers do.
+    """
+    if ncomp not in (1, 3) or len(samples) < width * height * ncomp or not width or not height:
+        raise ValueError("bad image for the JPEG encoder")
+    quality = min(100, max(1, quality))
+    tables = (_scaled(_Q_LUMA, quality), _scaled(_Q_CHROMA, quality))[:1 if ncomp == 1 else 2]
+    huffs = tuple((_codes(dc_n, dc_v), _codes(ac_n, ac_v)) for dc_n, dc_v, ac_n, ac_v in _HUFFMAN[:len(tables)])
+    data = jpeg_encode_scan(width, height, ncomp, bytes(samples), tables, huffs)
+
+    def segment(marker, body):
+        return struct.pack(">BBH", 0xFF, marker, len(body) + 2) + body
+
+    out = b"\xff\xd8" + segment(0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0")
+    out += segment(0xDB, b"".join(bytes([i]) + bytes(t[z] for z in ZIGZAG) for i, t in enumerate(tables)))
+    comps = [(1, 0x22 if ncomp == 3 else 0x11, 0), (2, 0x11, 1), (3, 0x11, 1)][:ncomp]
+    out += segment(0xC0, struct.pack(">BHHB", 8, height, width, ncomp) + b"".join(bytes(c) for c in comps))
+    dht = b""
+    for i, (dc_n, dc_v, ac_n, ac_v) in enumerate(_HUFFMAN[:len(tables)]):
+        dht += bytes([i]) + bytes(dc_n) + dc_v + bytes([0x10 | i]) + bytes(ac_n) + ac_v
+    out += segment(0xC4, dht)
+    sos = bytes([ncomp]) + b"".join(bytes([c[0], c[2] * 0x11]) for c in comps) + b"\0\x3f\0"
+    return out + segment(0xDA, sos) + data + b"\xff\xd9"
+
+
+def _jpeg_encode_scan(width, height, ncomp, samples, tables, huffs):
+    """Colour conversion, chroma subsampling, forward DCT, quantisation and Huffman coding of one
+    interleaved baseline scan -> entropy-coded bytes (byte-stuffed, padded with 1 bits)."""
+    clamp = lambda v: 0 if v < 0 else 255 if v > 255 else v
+    if ncomp == 1:
+        planes = [(bytes(samples[:width * height]), width, height)]
+        layout = [(0, 0, 0)]  # (plane, x block, y block) per block of the MCU
+        mcu_w = mcu_h = 8
+    else:
+        r, g, b = samples[0::3], samples[1::3], samples[2::3]
+        y = bytes(clamp(int(math.floor(0.299 * R + 0.587 * G + 0.114 * B + 0.5))) for R, G, B in zip(r, g, b))
+        cb = bytes(clamp(int(math.floor(-0.168736 * R - 0.331264 * G + 0.5 * B + 128.5))) for R, G, B in zip(r, g, b))
+        cr = bytes(clamp(int(math.floor(0.5 * R - 0.418688 * G - 0.081312 * B + 128.5))) for R, G, B in zip(r, g, b))
+        cw, ch = (width + 1) // 2, (height + 1) // 2
+        sub = []
+        for plane in (cb, cr):
+            out = bytearray(cw * ch)
+            for j in range(ch):
+                r0 = plane[2 * j * width:(2 * j + 1) * width]
+                r1 = plane[min(2 * j + 1, height - 1) * width:][:width]
+                for i in range(cw):
+                    a, b2 = 2 * i, min(2 * i + 1, width - 1)
+                    out[j * cw + i] = (r0[a] + r0[b2] + r1[a] + r1[b2] + 2) >> 2
+            sub.append(bytes(out))
+        planes = [(y, width, height), (sub[0], cw, ch), (sub[1], cw, ch)]
+        layout = [(0, 0, 0), (0, 1, 0), (0, 0, 1), (0, 1, 1), (1, 0, 0), (2, 0, 0)]
+        mcu_w = mcu_h = 16
+    cos = _COS
+    out = bytearray()
+    acc = nbits = 0
+    preds = [0, 0, 0]
+
+    def put(code, n):
+        nonlocal acc, nbits
+        acc = acc << n | code
+        nbits += n
+        while nbits >= 8:
+            nbits -= 8
+            byte = acc >> nbits & 255
+            out.append(byte)
+            if byte == 255:
+                out.append(0)
+        acc &= (1 << nbits) - 1
+
+    for my in range(0, height, mcu_h):
+        for mx in range(0, width, mcu_w):
+            for p, bx, by in layout:
+                plane, pw, ph = planes[p]
+                scale = 1 if p == 0 else 2  # chroma planes are half size
+                x0, y0 = (mx // scale) + 8 * bx, (my // scale) + 8 * by
+                # forward DCT of the 8x8 block, edges repeated past the plane
+                cols = [min(x0 + i, pw - 1) for i in range(8)]
+                rows = []
+                for j in range(8):
+                    src = plane[min(y0 + j, ph - 1) * pw:][:pw]
+                    f = [src[c] - 128 for c in cols]
+                    row = []
+                    for u in range(8):
+                        acc_u = 0.0  # a plain running sum: sum() rounds differently from C (Python 3.12+)
+                        for x in range(8):
+                            acc_u = acc_u + f[x] * cos[u][x]
+                        row.append(acc_u)
+                    rows.append(row)
+                q = tables[0 if p == 0 else 1]
+                zz = []
+                for k in range(64):
+                    z = ZIGZAG[k]
+                    v, u = z >> 3, z & 7
+                    coef = 0.0
+                    for j in range(8):
+                        coef = coef + cos[v][j] * rows[j][u]
+                    t = coef / q[z]
+                    m = int(math.floor(abs(t) + 0.5))
+                    zz.append(min(m, 1023) if t >= 0 else -min(m, 1023))
+                (dc_codes, dc_lens), (ac_codes, ac_lens) = huffs[0 if p == 0 else 1]
+                ci = p
+                diff = zz[0] - preds[ci]
+                preds[ci] = zz[0]
+                n = abs(diff).bit_length()
+                put(dc_codes[n], dc_lens[n])
+                if n:
+                    put(diff if diff >= 0 else diff + (1 << n) - 1, n)
+                run = 0
+                for k in range(1, 64):
+                    v = zz[k]
+                    if not v:
+                        run += 1
+                        continue
+                    while run > 15:
+                        put(ac_codes[0xF0], ac_lens[0xF0])
+                        run -= 16
+                    n = abs(v).bit_length()
+                    put(ac_codes[run << 4 | n], ac_lens[run << 4 | n])
+                    put(v if v >= 0 else v + (1 << n) - 1, n)
+                    run = 0
+                if run:
+                    put(ac_codes[0], ac_lens[0])
+    if nbits:
+        put((1 << (8 - nbits)) - 1, 8 - nbits)
+    return bytes(out)
+
+
 jpeg_frame = _c.jpeg_frame if _c else _jpeg_frame
+jpeg_encode_scan = _c.jpeg_encode_scan if _c else _jpeg_encode_scan

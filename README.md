@@ -109,8 +109,10 @@ The right strategy is chosen automatically for every file.
 - **Scanned documents** are converted as pictures. There is no text recognition (OCR), so the
   text in a scan is not editable.
 - **Images:** a few rare image encodings are left out: JBIG2 with Huffman coding or halftone
-  regions, arithmetic-coded or 12-bit JPEG, and JPEG 2000 with progression order changes. Spot
-  colours (Separation, DeviceN) and Lab colours are approximated.
+  regions, arithmetic-coded or 12-bit JPEG, and JPEG 2000 with progression order changes. Colour
+  profiles are not applied: CMYK pictures are converted to RGB with a simple formula, so strong
+  reds and blues can look a little different, and spot colours (Separation, DeviceN) and Lab
+  colours are approximated. CMYK JPEGs are stored again as RGB JPEGs, at quality 90.
 - **Rotated content:** pictures drawn at an angle other than a quarter turn are placed upright,
   and text printed sideways on a page that is not itself rotated is not turned back.
 - **Tables without drawn lines** in untagged PDFs become text aligned with tab stops rather

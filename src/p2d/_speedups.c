@@ -10,6 +10,7 @@
  *   inverse_mct   p2d/pdf/jpx.py _inverse_mct
  *   to_samples    p2d/pdf/jpx.py _to_samples
  *   jpeg_frame    p2d/pdf/jpeg.py _jpeg_frame
+ *   jpeg_encode_scan  p2d/pdf/jpeg.py _jpeg_encode_scan
  *   cmyk_to_rgb   p2d/model/images.py _py_cmyk_to_rgb
  *
  * All reads are bounds-checked against the input; bad input raises ValueError. Only the stable
@@ -1620,6 +1621,221 @@ done:
     return result;
 }
 
+/* ------------------------------------------------------------------ JPEG encoding */
+
+typedef struct {
+    uint8_t *d;
+    Py_ssize_t n, cap;
+    uint64_t acc;
+    int nbits;
+    int err;
+} jw_t;
+
+static void jw_put(jw_t *w, uint32_t code, int n) {
+    w->acc = (w->acc << n) | code;
+    w->nbits += n;
+    while (w->nbits >= 8) {
+        w->nbits -= 8;
+        uint8_t byte = (uint8_t)(w->acc >> w->nbits);
+        if (w->n + 2 > w->cap) {
+            Py_ssize_t cap = w->cap * 2 + 4096;
+            uint8_t *d = realloc(w->d, (size_t)cap);
+            if (!d) {
+                w->err = 1;
+                return;
+            }
+            w->d = d;
+            w->cap = cap;
+        }
+        w->d[w->n++] = byte;
+        if (byte == 255)
+            w->d[w->n++] = 0;
+    }
+    w->acc &= (((uint64_t)1) << w->nbits) - 1;
+}
+
+static int read_table(PyObject *seq, int *out, Py_ssize_t n) {
+    if (PySequence_Size(seq) < n) {
+        value_error("bad JPEG encoder table");
+        return -1;
+    }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *it = PySequence_GetItem(seq, i);
+        if (!it)
+            return -1;
+        out[i] = (int)PyLong_AsLong(it);
+        Py_DECREF(it);
+        if (PyErr_Occurred())
+            return -1;
+    }
+    return 0;
+}
+
+static inline uint8_t clamp_floor(double v) {
+    double f = floor(v);
+    return f < 0 ? 0 : f > 255 ? 255 : (uint8_t)f;
+}
+
+/* jpeg._jpeg_encode_scan: colour conversion, 4:2:0 subsampling, forward DCT, quantisation and
+   Huffman coding of one interleaved baseline scan */
+static PyObject *jpeg_encode_scan(PyObject *mod, PyObject *args) {
+    Py_ssize_t width, height, len;
+    int ncomp;
+    PyObject *samples_o, *tables_o, *huffs_o;
+    const uint8_t *samples;
+    if (!PyArg_ParseTuple(args, "nniOOO", &width, &height, &ncomp, &samples_o, &tables_o, &huffs_o) ||
+        get_bytes(samples_o, &samples, &len) < 0)
+        return NULL;
+    if ((ncomp != 1 && ncomp != 3) || width <= 0 || height <= 0 || height > MAX_PIXELS / width ||
+        len < width * height * ncomp)
+        return value_error("bad image for the JPEG encoder");
+    int ntab = ncomp == 1 ? 1 : 2;
+    int q[2][64], dcc[2][256], dcl[2][256], acc_[2][256], acl[2][256];
+    for (int t = 0; t < ntab; t++) {
+        PyObject *qt = PySequence_GetItem(tables_o, t), *hp = PySequence_GetItem(huffs_o, t);
+        PyObject *dc = hp ? PySequence_GetItem(hp, 0) : NULL, *ac = hp ? PySequence_GetItem(hp, 1) : NULL;
+        PyObject *dcc_o = dc ? PySequence_GetItem(dc, 0) : NULL, *dcl_o = dc ? PySequence_GetItem(dc, 1) : NULL;
+        PyObject *acc_o = ac ? PySequence_GetItem(ac, 0) : NULL, *acl_o = ac ? PySequence_GetItem(ac, 1) : NULL;
+        int bad = !qt || !dcc_o || !dcl_o || !acc_o || !acl_o || read_table(qt, q[t], 64) < 0 ||
+                  read_table(dcc_o, dcc[t], 256) < 0 || read_table(dcl_o, dcl[t], 256) < 0 ||
+                  read_table(acc_o, acc_[t], 256) < 0 || read_table(acl_o, acl[t], 256) < 0;
+        Py_XDECREF(qt); Py_XDECREF(hp); Py_XDECREF(dc); Py_XDECREF(ac);
+        Py_XDECREF(dcc_o); Py_XDECREF(dcl_o); Py_XDECREF(acc_o); Py_XDECREF(acl_o);
+        if (bad)
+            return NULL;
+        for (int k = 0; k < 64; k++)
+            if (q[t][k] < 1)
+                return value_error("bad JPEG quantisation table");
+    }
+    Py_ssize_t pw[3], ph[3];
+    uint8_t *planes[3] = {0};
+    jw_t w = {NULL, 0, 0, 0, 0, 0};
+    PyObject *result = NULL;
+    Py_ssize_t npx = width * height;
+    if (ncomp == 1) {
+        planes[0] = malloc((size_t)npx);
+        if (!planes[0]) goto nomem;
+        memcpy(planes[0], samples, (size_t)npx);
+        pw[0] = width;
+        ph[0] = height;
+    } else {
+        uint8_t *cb = malloc((size_t)npx), *cr = malloc((size_t)npx);
+        planes[0] = malloc((size_t)npx);
+        Py_ssize_t cw = (width + 1) / 2, ch = (height + 1) / 2;
+        planes[1] = malloc((size_t)(cw * ch));
+        planes[2] = malloc((size_t)(cw * ch));
+        if (!cb || !cr || !planes[0] || !planes[1] || !planes[2]) {
+            free(cb);
+            free(cr);
+            goto nomem;
+        }
+        for (Py_ssize_t i = 0; i < npx; i++) {
+            double R = samples[3 * i], G = samples[3 * i + 1], B = samples[3 * i + 2];
+            planes[0][i] = clamp_floor(0.299 * R + 0.587 * G + 0.114 * B + 0.5);
+            cb[i] = clamp_floor(-0.168736 * R - 0.331264 * G + 0.5 * B + 128.5);
+            cr[i] = clamp_floor(0.5 * R - 0.418688 * G - 0.081312 * B + 128.5);
+        }
+        for (int c = 0; c < 2; c++) {
+            const uint8_t *src = c ? cr : cb;
+            uint8_t *dst = planes[1 + c];
+            for (Py_ssize_t j = 0; j < ch; j++) {
+                const uint8_t *r0 = src + 2 * j * width;
+                const uint8_t *r1 = src + (2 * j + 1 < height ? 2 * j + 1 : height - 1) * width;
+                for (Py_ssize_t i = 0; i < cw; i++) {
+                    Py_ssize_t a = 2 * i, b = 2 * i + 1 < width ? 2 * i + 1 : width - 1;
+                    dst[j * cw + i] = (uint8_t)((r0[a] + r0[b] + r1[a] + r1[b] + 2) >> 2);
+                }
+            }
+        }
+        free(cb);
+        free(cr);
+        pw[0] = width;
+        ph[0] = height;
+        pw[1] = pw[2] = cw;
+        ph[1] = ph[2] = ch;
+    }
+    static const int L1[1][3] = {{0, 0, 0}};
+    static const int L3[6][3] = {{0, 0, 0}, {0, 1, 0}, {0, 0, 1}, {0, 1, 1}, {1, 0, 0}, {2, 0, 0}};
+    const int(*layout)[3] = ncomp == 1 ? L1 : L3;
+    int nblocks = ncomp == 1 ? 1 : 6, mcu = ncomp == 1 ? 8 : 16;
+    int64_t preds[3] = {0, 0, 0};
+    for (Py_ssize_t my = 0; my < height; my += mcu) {
+        for (Py_ssize_t mx = 0; mx < width; mx += mcu) {
+            for (int bi = 0; bi < nblocks; bi++) {
+                int p = layout[bi][0], scale = p == 0 ? 1 : 2, t = p == 0 ? 0 : 1;
+                Py_ssize_t x0 = mx / scale + 8 * layout[bi][1], y0 = my / scale + 8 * layout[bi][2];
+                double rows[8][8];
+                for (int j = 0; j < 8; j++) {
+                    Py_ssize_t yy = y0 + j < ph[p] - 1 ? y0 + j : ph[p] - 1;
+                    const uint8_t *src = planes[p] + yy * pw[p];
+                    int f[8];
+                    for (int i = 0; i < 8; i++)
+                        f[i] = (int)src[x0 + i < pw[p] - 1 ? x0 + i : pw[p] - 1] - 128;
+                    for (int u = 0; u < 8; u++) {
+                        double sum = 0.0;
+                        for (int x = 0; x < 8; x++)
+                            sum = sum + f[x] * COS8[u][x];
+                        rows[j][u] = sum;
+                    }
+                }
+                int zz[64];
+                for (int k = 0; k < 64; k++) {
+                    int z = ZIGZAG[k], v = z >> 3, u = z & 7;
+                    double coef = 0.0;
+                    for (int j = 0; j < 8; j++)
+                        coef = coef + COS8[v][j] * rows[j][u];
+                    double tq = coef / q[t][z];
+                    double m = floor(fabs(tq) + 0.5);
+                    int mi = m > 1023 ? 1023 : (int)m;
+                    zz[k] = tq >= 0 ? mi : -mi;
+                }
+                int64_t diff = zz[0] - preds[p];
+                preds[p] = zz[0];
+                int64_t ad = diff < 0 ? -diff : diff;
+                int n = 0;
+                while (ad >> n)
+                    n++;
+                jw_put(&w, (uint32_t)dcc[t][n], dcl[t][n]);
+                if (n)
+                    jw_put(&w, (uint32_t)(diff >= 0 ? diff : diff + ((int64_t)1 << n) - 1), n);
+                int run = 0;
+                for (int k = 1; k < 64; k++) {
+                    int v = zz[k];
+                    if (!v) {
+                        run++;
+                        continue;
+                    }
+                    while (run > 15) {
+                        jw_put(&w, (uint32_t)acc_[t][0xF0], acl[t][0xF0]);
+                        run -= 16;
+                    }
+                    int av = v < 0 ? -v : v, s = 0;
+                    while (av >> s)
+                        s++;
+                    jw_put(&w, (uint32_t)acc_[t][run << 4 | s], acl[t][run << 4 | s]);
+                    jw_put(&w, (uint32_t)(v >= 0 ? v : v + (1 << s) - 1), s);
+                    run = 0;
+                }
+                if (run)
+                    jw_put(&w, (uint32_t)acc_[t][0], acl[t][0]);
+                if (w.err) goto nomem;
+            }
+        }
+    }
+    if (w.nbits)
+        jw_put(&w, (1u << (8 - w.nbits)) - 1, 8 - w.nbits);
+    if (w.err) goto nomem;
+    result = PyBytes_FromStringAndSize((const char *)w.d, w.n);
+    goto done;
+nomem:
+    PyErr_NoMemory();
+done:
+    for (int i = 0; i < 3; i++)
+        free(planes[i]);
+    free(w.d);
+    return result;
+}
+
 /* ------------------------------------------------------------------ colour */
 
 /* images._py_cmyk_to_rgb */
@@ -1653,6 +1869,8 @@ static PyMethodDef methods[] = {
     {"to_samples", to_samples, METH_VARARGS, "to_samples(vals, depth, signed, rev) -> bytes"},
     {"jpeg_frame", jpeg_frame, METH_VARARGS, "jpeg_frame(width, height, comps, scans, transform) -> bytes"},
     {"cmyk_to_rgb", cmyk_to_rgb, METH_O, "cmyk_to_rgb(data) -> RGB bytes"},
+    {"jpeg_encode_scan", jpeg_encode_scan, METH_VARARGS,
+     "jpeg_encode_scan(width, height, ncomp, samples, tables, huffs) -> entropy-coded bytes"},
     {NULL, NULL, 0, NULL}};
 
 static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "_speedups",
