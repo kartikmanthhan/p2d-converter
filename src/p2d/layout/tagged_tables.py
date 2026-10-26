@@ -682,20 +682,58 @@ def _join_split_tables(blocks):
                 (c.borders or {}).pop("bottom", None)
             for c in nxt:
                 (c.borders or {}).pop("top", None)
-        if nxt is not None and [c.span for c in last] == [c.span for c in nxt] and \
-                not any(c.vmerge for c in last + nxt) and _cell_text(last[0]) and not _cell_text(nxt[0]) \
-                and any(map(_cell_text, nxt)):   # second half of the row the break split
-            for ca, cb in zip(last, nxt):
-                ca.blocks = [x for x in ca.blocks if _inked(x)] + [x for x in cb.blocks if _inked(x)] or ca.blocks[:1]
-                if ca.borders is not None and cb.borders is not None:
-                    ca.borders["bottom"] = cb.borders.get("bottom")
+        if nxt is not None and _continues(last, nxt):   # second half of the row the break split
+            _merge_row(last, nxt)
             rows = rows[1:]
         n = len(a.rows)
         a.rows = a.rows + rows
         if a.row_h or b.row_h:
             a.row_h = (a.row_h + [0] * n)[:n] + b.row_h[len(b.rows) - len(rows):]
         a.page1, a.bottom = b.page1, b.bottom
+    for t in out:   # a table tagged as one: the row split by a page break is two rows of it
+        if isinstance(t, Table) and t.page1 > t.page0:
+            _join_split_rows(t)
     return out
+
+
+def _continues(last, nxt):
+    """nxt is the rest of row `last`: the same cells, an empty first cell under a filled one, and
+    not a bold heading row under plain text (a heading starts the next group of rows)."""
+    def bold(c):
+        runs = [r for b in c.blocks if isinstance(b, Para) for r in b.runs if r.kind == "t" and r.text.strip()]
+        return bool(runs) and all(r.fmt and r.fmt.bold for r in runs)
+    def short_title(c):   # "EFFICIENCY", "General Requirements"; not "devices listed on the ..."
+        t = _cell_text(c)
+        return len(t.split()) <= 6 and not t[:1].islower()
+    heading = all(bold(cb) and not bold(ca) and short_title(cb) for ca, cb in zip(last, nxt) if _cell_text(cb))
+    return [c.span for c in last] == [c.span for c in nxt] and not any(c.vmerge for c in last + nxt) \
+        and bool(_cell_text(last[0])) and not _cell_text(nxt[0]) and any(map(_cell_text, nxt)) and not heading
+
+
+def _merge_row(last, nxt):
+    for ca, cb in zip(last, nxt):
+        ca.blocks = [x for x in ca.blocks if _inked(x)] + [x for x in cb.blocks if _inked(x)] or ca.blocks[:1]
+        if ca.borders is not None and cb.borders is not None:
+            ca.borders["bottom"] = cb.borders.get("bottom")
+
+
+def _join_split_rows(t):
+    """Rows of one table on either side of a page break, where the second starts on a later page
+    than the first ends and continues it (empty first cell): one row again. The page change keeps
+    sub-rows with an empty first cell ("Make", "Model" under an item) apart."""
+    def pages(row):
+        ps = [(b.page0, b.page1) for c in row for b in c.blocks if isinstance(b, Para) and _inked(b)]
+        return (min(p[0] for p in ps), max(p[1] for p in ps)) if ps else None
+    r = 0
+    while r + 1 < len(t.rows):
+        a, b = pages(t.rows[r]), pages(t.rows[r + 1])
+        if a and b and b[0] > a[1] and _continues(t.rows[r], t.rows[r + 1]):
+            _merge_row(t.rows[r], t.rows[r + 1])
+            del t.rows[r + 1]
+            if r + 1 < len(t.row_h):
+                del t.row_h[r + 1]
+            continue
+        r += 1
 
 
 def _drop_inner_blanks(blocks):

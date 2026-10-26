@@ -287,3 +287,37 @@ def test_two_lines_of_three_columns_are_a_table_but_two_columns_stay_text():
     assert doc.count("<w:tbl>") == 1 and doc.count("<w:tr>") == 2
     two = line(72, 650, b"Place") + line(300, 650, b"Signature") + line(72, 630, b"Date") + line(300, 630, b"Name")
     assert "<w:tbl>" not in parts(untagged(two))["word/document.xml"]   # label / value pairs: tabbed text
+
+
+def test_text_flows_on_and_a_new_page_starts_only_after_a_part_ends():
+    # the first page ends a few lines short of its bottom (its next paragraph did not fit there)
+    full = b"".join(line(72, 800 - 20 * k, b"Line %d nearly fills the first page, ending a little early." % k) for k in range(34))
+    second = b"".join(line(72, 800 - 20 * k, b"Second %s, the page continues the text." % w) for k, w in enumerate((b"alpha", b"beta", b"gamma")))
+    third = b"".join(line(72, 800 - 20 * k, b"Third %s, a new part on a fresh page." % w) for k, w in enumerate((b"one", b"two", b"three")))
+    doc = parts(three_pages([full, second, third], [(0, bytes(12))] * 3))["word/document.xml"]
+    paras = re.findall(r"<w:p>.*?</w:p>", doc, re.S)
+    at = lambda s: next(p for p in paras if s in p)
+    assert "<w:pageBreakBefore/>" not in at("Second alpha")   # page 1 was (nearly) full: the text flows on
+    assert "<w:pageBreakBefore/>" in at("Third one")   # page 2 ended with most of it blank: a new part
+
+
+def test_row_split_by_a_page_break_inside_one_table_is_one_row():
+    from p2d.layout.tagged_tables import _join_split_rows
+    from p2d.model import Cell, Fmt, Para, Run, Table
+
+    def cell(text, page, bold=False):
+        p = Para([Run(text, Fmt("Arial", 11, bold, False, None, False, None))] if text else [])
+        p.page0 = p.page1 = page
+        return Cell([p])
+    rows = [[cell("C5.10", 1), cell("Certification", 1), cell("BIS", 1)],
+            [cell("C5.11", 1), cell("Collaboration", 1), cell("Display inputs anywhere on the", 1)],
+            [cell("", 2), cell("", 2), cell("screen (Quad View, Dual View).", 2)],    # the rest of C5.11
+            [cell("", 2), cell("Make", 2), cell("To be specified", 2)],               # a sub-row: same page
+            [cell("C5.12", 2), cell("Touch", 2), cell("Yes", 2)],
+            [cell("", 3), cell("EFFICIENCY", 3, bold=True), cell("", 3)]]             # a heading row
+    t = Table(rows, [40, 120, 200], 0, 0, set())
+    t.page0, t.page1 = 1, 3
+    _join_split_rows(t)
+    texts = [[c.blocks[-1].text() if c.blocks else "" for c in r] for r in t.rows]
+    assert len(t.rows) == 5 and "screen (Quad View" in t.rows[1][2].blocks[-1].text()
+    assert texts[2][1] == "Make" and texts[4][1] == "EFFICIENCY"

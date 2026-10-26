@@ -123,7 +123,10 @@ The right strategy is chosen automatically for every file.
 - Headers and footers, with live page numbers ("Page 3 of 10", "Sheet 3 of 10", "Seite 3 von 10" …)
   and the lines drawn under a letterhead or above a footer
 - Watermarks (the same picture behind the text on every page) stay behind the text, in their place
-- A page break wherever the PDF starts a new page
+- Text flows on from one PDF page to the next, so no page is left half empty when Word fills
+  pages differently; a new page starts only where the PDF starts a part on a fresh page: the page
+  before ends with a quarter or more of it blank, or the page opens with a title ("ANNEXURE-III",
+  "List of Abbreviations") though more would have fitted on the page before
 - Text placed outside the visible page (left behind by some PDF generators) is left out, unless it
   continues a line that starts on the page
 - Text a tagged PDF draws but leaves out of its tag tree (broken tags, e.g. in documents
@@ -135,6 +138,10 @@ Give it a few PDFs of the same form and it builds one Word template for
 [docxtpl](https://docxtpl.readthedocs.io/): text all PDFs share stays as it is, values that differ
 become placeholders named after their label (`PR No.: {{ PR_No }}`), and parts only some PDFs
 have are wrapped in `{%tr if has_State_Reasons %}` … `{%tr endif %}` (`{%p … %}` outside tables).
+A sentence that changes in several places gets one placeholder per change, named after the words
+before it (`Order {{ Order }} was placed by {{ Order_was_placed_by }}`); a label that repeats,
+such as one column per approver, becomes a list (`{{ Approved_By[0] }}`, `{{ Approved_By[1] }}`).
+Headers and footers are compared too, with page numbers kept live.
 
 ```python
 from p2d import Template
@@ -144,8 +151,9 @@ t.fields, t.flags, t.contexts["a.pdf"]               # placeholder names, has_�
 t.save("out_dir")                                    # template.docx, values.csv, contexts.json
 ```
 
-`template.docx` has the placeholders and tags in red bold so they are easy to spot,
-`values.csv` one row per sample PDF and `contexts.json` one ready render context per sample PDF.
+`template.docx` is the template to fill: filled-in values take the style of the text around
+them. `template_marked.docx` is the same with placeholders and tags in red bold, to review them.
+`values.csv` has one row per sample PDF and `contexts.json` one ready render context per sample PDF.
 Use 3–5 or more samples of one layout with different values: a value that is the same in every
 sample is taken for fixed text. The template is a normal Word file, so placeholders can be renamed
 or added in Word.
@@ -167,6 +175,12 @@ or with `t.render(context)`, which returns the filled `.docx` as bytes.
 
 A placeholder missing from the context renders empty; a missing `has_…` flag leaves its part out.
 
+## Viewing in Word
+
+Documents open in Print Layout with the space between pages shown. If pages ever appear without
+gaps and headers or footers seem missing, Word's "hide white space" view was switched on in Word:
+double-click the line between two pages to turn it off.
+
 ## Limitations
 
 - **Encrypted PDFs** cannot be converted; the converter stops with an error message.
@@ -178,15 +192,6 @@ A placeholder missing from the context renders empty; a missing `has_…` flag l
 - **Fonts:** fonts that are missing on the computer opening the document are replaced by Word,
   which can move line and page breaks. TeX documents use Latin Modern, which falls back to
   Times New Roman, Arial or Courier New when it is not installed.
-- **Page flow:** each PDF page normally starts a new page in Word. After a page filled to its
-  bottom edge the text flows on instead, so that a line Word needs extra room for is not left
-  alone on a page.
-- **Templates:** one placeholder per cell or paragraph (two values changing in one sentence
-  become one placeholder); varying lists of people give numbered names such as `Approved_By_2`;
-  headers and footers are taken from one sample, not compared; filled-in values take the
-  placeholder's style (red and bold unless built with `mark=None`).
-- **Viewing in Word:** if pages appear without gaps and headers or footers seem to be missing,
-  Word's "hide white space" view is on. Double-click the line between two pages to turn it off.
 
 ## License
 

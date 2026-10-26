@@ -463,8 +463,8 @@ def _percentile(vals, q):
 
 
 def _spacing(out):
-    """Vertical whitespace between consecutive blocks -> space-before; page breaks
-    where the PDF page ended early (an explicit break in the source)."""
+    """Vertical whitespace between consecutive blocks -> space-before; page breaks only where
+    the PDF page ended well before its bottom (a part ends there, the next starts on a new page)."""
     # line pitch / font size ratio of this document's multi-line paragraphs; single-line
     # paragraphs get the same pitch so Word's line boxes match the PDF's.
     ratios = sorted(b.line / _size(b) for b in out.blocks if isinstance(b, Para) and b.line and _size(b))
@@ -494,14 +494,16 @@ def _spacing(out):
                     b.before = max(0.0, min(b.top - prev.bottom, 72.0))
             else:
                 b.before = 0.0
-                # each PDF page starts a new page, so pages keep the PDF's content (a paragraph
-                # running across the boundary is one block and is not split) -- except after a page
-                # filled to its bottom: Word may need a line or two more there, and a forced break
-                # would leave those lines alone on a page of their own. (Empty spacer lines at the
-                # page's end don't count as content.)
+                # the text flows on from one PDF page to the next, so a page Word fills differently
+                # never leaves a half-empty page behind. A new page starts only where a part starts
+                # afresh in the PDF: the page before ended with a quarter or more of it blank, or
+                # the page opens with a title though two more lines would have fitted above it.
+                # (Empty spacer lines at the page's end don't count as content.)
                 ref = last_ink if last_ink is not None and last_ink.page1 == prev.page1 else prev
                 ps = out.sec(ref.page1)
-                if ps.h - ps.margins[2] - ref.bottom > 24:
+                body = ps.h - ps.margins[0] - ps.margins[2]
+                room = ps.h - ps.margins[2] - ref.bottom
+                if room > 0.25 * body or (room >= 24 and _title(b, out.normal.size)):
                     b.page_break = True
                     b.before = max(0.0, min(b.top - out.sec(b.page0).margins[0], 72.0))
         prev = b
@@ -525,6 +527,21 @@ def _spacing(out):
         carry = False
         keep.append(b)
     out.blocks = keep
+
+
+_CLAUSE = re.compile(r"\(?[0-9A-Za-z]{1,5}[.)]")   # "28.0", "5.4.", "F.", "(iv)": a numbered clause
+
+
+def _title(b, body_size):
+    """A short bold (or larger) line that is not a numbered clause: "ANNEXURE-III", "List of
+    Abbreviations", "PART-3" -- what a part opens with."""
+    if not isinstance(b, Para):
+        return False
+    text = b.text().strip()
+    runs = [r for r in b.runs if r.kind == "t" and r.text.strip()]
+    if not runs or not text or len(text) > 50 or len(text.split()) > 6 or _CLAUSE.match(text):
+        return False
+    return all(r.fmt and (r.fmt.bold or (r.fmt.size or 0) > 1.15 * body_size) for r in runs)
 
 
 def _size(p):

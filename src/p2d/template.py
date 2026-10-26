@@ -1,14 +1,18 @@
 """Several PDFs of the same kind -> one Word template (docxtpl / Jinja2) + the values that differ.
 
 Text every PDF shares stays as it is. Where the PDFs differ the template gets a Jinja
-placeholder named after its label ("PR No.:" -> ``{{ PR_No }}``). Rows and paragraphs that only
-some PDFs have are wrapped in ``{%tr if has_X %}`` / ``{%p if has_X %}`` blocks. Placeholders and
-tags are red + bold so they stand out (``mark=None`` keeps the original text style).
+placeholder named after its label ("PR No.:" -> ``{{ PR_No }}``); a sentence that changes in
+several places gets one placeholder per change, named after the words before it
+(``Signed By {{ Approved_By_Signed_By }}``). A label that repeats (one column per approver) is
+a list: ``{{ Approved_By[1].Signed_By }}``. Rows and paragraphs that only some PDFs have are
+wrapped in ``{%tr if has_X %}`` / ``{%p if has_X %}`` blocks. Headers and footers are compared
+too. In template.docx placeholders and tags are red + bold so they stand out (``mark=None``
+keeps the original text style); render() always fills values in the original style.
 
     >>> from p2d import Template
     >>> t = Template.from_pdfs(["a.pdf", "b.pdf", "c.pdf"])
     >>> t.fields, t.flags            # placeholder names, has_... flags
-    >>> t.contexts["a.pdf"]          # {"PR_No": "10080609", ..., "has_State_Reasons": True}
+    >>> t.contexts["a.pdf"]          # {"PR_No": "10080609", "Approved_By": [...], "has_State_Reasons": True}
     >>> t.save("out_dir")            # template.docx, values.csv, contexts.json
     >>> t.render(t.contexts["a.pdf"])   # filled .docx bytes (needs docxtpl)
 
@@ -18,8 +22,8 @@ Building the template is pure standard library; only ``render()`` needs docxtpl
 How it works: each PDF becomes the document model, flattened into units (top-level paragraphs
 and single table rows -- rows, not tables, because page breaks split the same table at different
 rows in different PDFs). Units are lined up across the PDFs by their label with difflib; within
-each lined-up slot, words common to every PDF stay fixed and the differing middle becomes the
-placeholder.
+each lined-up slot, runs of words common to every PDF stay fixed and each differing stretch
+between them becomes a placeholder.
 
 Command line:  python -m p2d.template out_dir a.pdf b.pdf [c.pdf ...]   (or: out_dir folder)
 """
@@ -45,11 +49,13 @@ LABEL = re.compile(r"[^:]{1,60}:(?!\d)")   # "Label:" -- a colon before a digit 
 class Template:
     """A docxtpl template built from several PDFs, plus each PDF's values."""
 
-    def __init__(self, document: Document, fields: List[str], flags: List[str], contexts: Dict[str, dict]):
+    def __init__(self, document: Document, fields: List[str], flags: List[str], contexts: Dict[str, dict],
+                 marked=()):
         self.document = document   # the template as a document model
-        self.fields = fields       # placeholder names, in document order
+        self.fields = fields       # placeholder names (a list for a repeated label), in document order
         self.flags = flags         # has_... names guarding the optional parts
         self.contexts = contexts   # PDF name -> render context (every field and flag defined)
+        self._marked = list(marked)   # (placeholder run, its text's own style) for render()
 
     @classmethod
     def from_pdfs(cls, pdfs: Iterable[PdfSource], mark: Optional[str] = "C00000") -> "Template":
@@ -65,21 +71,35 @@ class Template:
         docs = [build_document(data) for _, data in named]
         return _Builder(docs, [n for n, _ in named], mark).build()
 
-    def docx_bytes(self) -> bytes:
-        buf = io.BytesIO()
-        DocxWriter(self.document).save(buf)
-        return buf.getvalue()
+    def docx_bytes(self, marked: bool = True) -> bytes:
+        """The template as .docx; marked=False writes the placeholders in their text's own style."""
+        marks = [(r, r.fmt) for r, _ in self._marked]
+        if not marked:
+            for r, own in self._marked:
+                r.fmt = own
+        try:
+            buf = io.BytesIO()
+            DocxWriter(self.document).save(buf)
+            return buf.getvalue()
+        finally:
+            for r, fmt in marks:
+                r.fmt = fmt
 
     def save(self, out_dir) -> Path:
-        """Write template.docx, values.csv (one row per PDF) and contexts.json into `out_dir`."""
+        """Write template.docx (to fill: values take the text's style), template_marked.docx (the
+        same with placeholders and tags marked, to review), values.csv (one row per PDF) and
+        contexts.json into `out_dir`."""
         out = Path(out_dir)
         out.mkdir(parents=True, exist_ok=True)
-        (out / "template.docx").write_bytes(self.docx_bytes())
+        (out / "template.docx").write_bytes(self.docx_bytes(marked=False))
+        if self._marked or self.flags:
+            (out / "template_marked.docx").write_bytes(self.docx_bytes())
         names = self.fields + self.flags
         with open(out / "values.csv", "w", newline="", encoding="utf-8-sig") as f:
             w = csv.DictWriter(f, ["pdf"] + names)
             w.writeheader()
-            w.writerows({"pdf": pdf, **ctx} for pdf, ctx in self.contexts.items())
+            w.writerows({"pdf": pdf, **{k: json.dumps(v, ensure_ascii=False) if isinstance(v, list) else v
+                                        for k, v in ctx.items()}} for pdf, ctx in self.contexts.items())
         (out / "contexts.json").write_text(json.dumps(self.contexts, ensure_ascii=False, indent=2), encoding="utf-8")
         return out
 
@@ -89,7 +109,7 @@ class Template:
             from docxtpl import DocxTemplate
         except ImportError as e:   # optional: building templates needs nothing beyond the stdlib
             raise ImportError("Template.render needs docxtpl: pip install p2d-converter[template]") from e
-        doc = DocxTemplate(io.BytesIO(self.docx_bytes()))
+        doc = DocxTemplate(io.BytesIO(self.docx_bytes(marked=False)))   # values in the text's own style
         doc.render(context, autoescape=autoescape)
         buf = io.BytesIO()
         doc.save(buf)
@@ -101,18 +121,15 @@ class _Builder:
 
     def __init__(self, docs: List[Document], names: List[str], mark: Optional[str]):
         self.docs, self.names, self.mark = docs, names, mark
-        self.base, self.slots = _align([_units(d) for d in docs])
-        self.out = docs[self.base]                 # its sections/styles carry the template
-        self.fields, self.flags = [], []
-        self.values = [dict() for _ in docs]
+        self.flags = []
+        self.values = [dict() for _ in docs]       # flags only; placeholder values live in self.uses
         self.flag_of = {}                          # set of PDFs having a part -> its flag
-        self.blocks, self.group, self.gtable = [], [], None
-        self.prev_label = ""                       # a fixed "Label:" just before names the next placeholder
+        self.uses = []                             # placeholder uses: dict(group, parts=[(sub, run, {pdf: value})])
+        self.marked = []                           # (placeholder run, its text's own style)
 
-    # -- naming
     def _unique(self, name):
         base, k = name, 2
-        while name in self.fields or name in self.flags:
+        while name in self.flags:
             name, k = "%s_%d" % (base, k), k + 1
         return name
 
@@ -121,20 +138,31 @@ class _Builder:
 
     # -- template pieces
     def _placeholder(self, texts, present, label, blocks):
-        """Differing text -> one paragraph: fixed prefix, {{ name }}, fixed suffix.
-        ponytail: one placeholder per cell; two separate changes in one sentence merge into one."""
-        pre, mids, suf = _split(texts)
-        name = self._unique(_jinja_name(label) or _jinja_name(pre) or _jinja_name(self.prev_label)
-                            or "Field_%d" % (len(self.fields) + 1))
-        self.fields.append(name)
-        for i, m in zip(present, mids):
-            self.values[i][name] = m
+        """Differing text -> one paragraph: the shared words fixed, one placeholder per stretch
+        that differs. Named after `label`, else the fixed words before it (set when finishing)."""
+        segs = _segments(texts)
+        lead = segs[0][1] if segs[0][0] == "fixed" else ""
+        by_lead = not _jinja_name(label) and bool(_jinja_name(lead))   # the group is named by the words it starts with
+        group = _jinja_name(label) or _jinja_name(lead) or _jinja_name(self.prev_label)
         fmt = _fmt_of(blocks, self.out)
         src = next((b for b in blocks if isinstance(b, Para)), None)
         p = copy.copy(src) if src else Para([])
-        p.runs = ([Run(pre + " ", fmt)] if pre else []) + [Run("{{ %s }}" % name, self._style(fmt))]
-        if suf:
-            p.runs.append(Run(" " + suf, fmt))
+        p.runs, parts, before = [], [], ""
+        for kind, v in segs:
+            if kind == "fixed":
+                p.runs.append(Run((" " if p.runs else "") + v + " ", fmt))
+                before = v
+                continue
+            r = Run("", self._style(fmt))
+            self.marked.append((r, fmt))
+            # the words before name the part, unless they already name the group
+            sub = "" if not before or (by_lead and not parts) else _jinja_name(" ".join(before.split()[-3:]))
+            parts.append([sub, r, dict(zip(present, v))])
+            p.runs.append(r)
+            before = ""
+        if p.runs and p.runs[-1].text.endswith(" "):
+            p.runs[-1].text = p.runs[-1].text.rstrip()
+        self.uses.append(dict(group=group, parts=parts))
         return [p]
 
     def _flag(self, present, label):
@@ -174,8 +202,13 @@ class _Builder:
         self.group, self.gtable = [], None
 
     # -- the walk
-    def build(self) -> Template:
-        for s in self.slots:
+    def _walk(self, unit_lists, out):
+        """Units of each PDF -> template blocks (the lined-up parts, placeholders and if-blocks)."""
+        base, slots = _align(unit_lists)
+        self.out = out or self.docs[base]
+        self.blocks, self.group, self.gtable = [], [], None
+        self.prev_label = ""                       # a fixed "Label:" just before names the next placeholder
+        for s in slots:
             present = [i for i, u in enumerate(s) if u]
             label_here = ""
             optional = len(present) < len(s)
@@ -185,7 +218,7 @@ class _Builder:
             rep = s[max(present, key=lambda i: len(s[i]["cells"]))]
             if "para" in rep:
                 texts = [s[i]["cells"][0] for i in present]
-                if self._varies(texts):
+                if self._varies(texts) and not rep.get("live"):
                     bl = self._placeholder(texts, present, "", [rep["para"]])
                 else:
                     bl = [rep["para"]]
@@ -200,7 +233,7 @@ class _Builder:
                 for ci, cell in enumerate(rep["row"]):
                     texts = [s[i]["cells"][ci] if ci < len(s[i]["cells"]) else "" for i in present]
                     c = copy.copy(cell)
-                    if self._varies(texts):
+                    if self._varies(texts) and not rep.get("live"):
                         label = _lead(rep["cells"][0]) if ci > 0 and rep["cells"][0] else ""
                         c.blocks = self._placeholder(texts, present, label, cell.blocks)
                     elif texts[0].endswith(":"):
@@ -219,28 +252,143 @@ class _Builder:
                     self.group.append((rep["ri"], cells))
             self.prev_label = label_here
         self._flush()
+        return base, self.blocks
 
-        for b in self.blocks:   # one flowing section: the parts come from different PDFs and pages
+    def _names(self):
+        """Name the placeholders: a group used once is {{ Group }} / {{ Group_Sub }}; a group used
+        several times (a label repeated per column or row) is a list, {{ Group[i] }} /
+        {{ Group[i].Sub }}. Returns (field names, per-PDF values)."""
+        n = 0
+        for u in self.uses:   # unnamed: number them in document order
+            if not u["group"]:
+                n += 1
+                u["group"] = "Field_%d" % n
+        count = {}
+        for u in self.uses:
+            count[u["group"]] = count.get(u["group"], 0) + 1
+        fields, values, seen = [], [dict() for _ in self.docs], {}
+        for u in self.uses:
+            g, parts = u["group"], u["parts"]
+            subs = [sub or ("text" if count[g] > 1 else "") for sub, _, _ in parts]
+            for k in range(len(subs)):   # two stretches after the same words: number the later ones
+                if subs[k] in subs[:k]:
+                    subs[k] = "%s_%d" % (subs[k] or "part", subs[:k].count(subs[k]) + 1)
+            if count[g] == 1:
+                for (sub, r, vals), sb in zip(parts, subs):
+                    name = self._unique_field(g + ("_" + sb if sb else ""), fields)
+                    fields.append(name)
+                    r.text = "{{ %s }}" % name
+                    for i in range(len(self.docs)):
+                        values[i][name] = vals.get(i, "")
+                continue
+            k = seen.setdefault(g, [0])
+            if k[0] == 0:
+                fields.append(g)
+                for i in range(len(self.docs)):
+                    values[i][g] = []
+            plain = all(not sub for uu in self.uses if uu["group"] == g for sub, _, _ in uu["parts"]) \
+                and all(len(uu["parts"]) == 1 for uu in self.uses if uu["group"] == g)
+            for (sub, r, vals), sb in zip(parts, subs):
+                r.text = "{{ %s[%d]%s }}" % (g, k[0], "" if plain else "." + sb)
+            for i in range(len(self.docs)):
+                item = parts[0][2].get(i, "") if plain else {sb: vals.get(i, "") for (_, _, vals), sb in zip(parts, subs)}
+                values[i][g].append(item)
+            k[0] += 1
+        for g in seen:   # every item of a list has every key, so no PDF hits an undefined one
+            keys = []
+            for i in range(len(self.docs)):
+                for item in values[i][g]:
+                    keys += [x for x in (item if isinstance(item, dict) else ()) if x not in keys]
+            for i in range(len(self.docs)):
+                values[i][g] = [{x: it.get(x, "") for x in keys} if isinstance(it, dict) else it for it in values[i][g]]
+        return fields, values
+
+    def _unique_field(self, name, fields):
+        base, k = name, 2
+        while name in fields or name in self.flags:
+            name, k = "%s_%d" % (base, k), k + 1
+        return name
+
+    def build(self) -> Template:
+        base, blocks = self._walk([_units(d.blocks) for d in self.docs], None)
+        out = self.docs[base]                      # its sections/styles carry the template
+        for b in blocks:   # one flowing section: the parts come from different PDFs and pages
             b.page0 = b.page1 = 0
             b.page_break = False
-        out = self.out
-        out.blocks = self.blocks
+        out.blocks = blocks
         out.sections, out.page_section = out.sections[:1], [0]
-        names = self.fields + self.flags
-        contexts = {pdf: {n: v.get(n, "") for n in names} for pdf, v in zip(self.names, self.values)}
-        return Template(out, self.fields, self.flags, contexts)
+        sec = out.sections[0]
+        # headers and footers: compared across the PDFs like the body (page numbers stay live)
+        for part in ("header", "footer", "first_header", "first_footer"):
+            lists = [_units(getattr(d.sections[0], part) or [], hf=True) for d in self.docs]
+            if any(lists) and getattr(sec, part) is not None:
+                hb, hblocks = self._walk(lists, out)
+                setattr(sec, part, hblocks)
+        fields, values = self._names()
+        names = fields + self.flags
+        contexts = {pdf: {n: {**v, **f}.get(n, "") for n in names}
+                    for pdf, v, f in zip(self.names, values, self.values)}
+        return Template(out, fields, self.flags, contexts, self.marked)
+
+
+def _segments(texts):
+    """Texts of one slot -> [("fixed", words) | ("var", [each text's words there])]: runs of words
+    every text shares, in order, stay fixed; each stretch between them varies. A shared run in the
+    middle must be two words or more (or a "Label:"), so a stray "of" or "the" does not split a
+    value. A text seen in only one PDF keeps only its "Label:" fixed."""
+    if len(texts) == 1:
+        pre, mids, suf = _split(texts)
+        return ([("fixed", pre)] if pre else []) + [("var", mids)]
+    words = [t.split() for t in texts]
+    maps = []
+    common = set(range(len(words[0])))
+    for w in words[1:]:
+        m = {}
+        for a, b, size in difflib.SequenceMatcher(None, words[0], w, autojunk=False).get_matching_blocks():
+            for k in range(size):
+                m[a + k] = b + k
+        maps.append(m)
+        common &= set(m)
+    runs = []   # runs of shared words, consecutive in every text
+    for a in sorted(common):
+        if runs and a == runs[-1][-1] + 1 and all(m[a] == m[runs[-1][-1]] + 1 for m in maps):
+            runs[-1].append(a)
+        else:
+            runs.append([a])
+    n0 = len(words[0])
+    runs = [r for r in runs if r[0] == 0 or r[-1] == n0 - 1 or len(r) >= 2 or words[0][r[-1]].endswith(":")]
+    segs, at = [], [0] * len(words)   # where each text's next unconsumed word is
+    for r in runs:
+        starts = [r[0]] + [m[r[0]] for m in maps]
+        mids = [" ".join(w[a:b]) for w, a, b in zip(words, at, starts)]
+        if any(mids):
+            segs.append(("var", mids))
+        segs.append(("fixed", " ".join(words[0][r[0]:r[-1] + 1])))
+        at = [r[-1] + 1] + [m[r[-1]] + 1 for m in maps]
+    mids = [" ".join(w[a:]) for w, a in zip(words, at)]
+    if any(mids):
+        segs.append(("var", mids))
+    if not any(k == "var" for k, _ in segs):   # same words, only spacing differs
+        segs.append(("var", [""] * len(texts)))
+    return segs
 
 
 # -- lining the PDFs up
 
-def _text(blocks):
+def _text(blocks, hf=False):
     out = []
     for b in blocks:
         if isinstance(b, Para):
-            out.append(b.text())
+            out.append("".join("#" if r.kind == "field" else r.text for r in b.runs) if hf else b.text())
         elif isinstance(b, Table):
-            out += [_text(c.blocks) for r in b.rows for c in r]
+            out += [_text(c.blocks, hf) for r in b.rows for c in r]
     return " ".join(out)
+
+
+def _live(blocks):
+    """Holds a field (a page number) that a placeholder would turn into fixed text."""
+    return any(r.kind == "field" for b in blocks if isinstance(b, Para) for r in b.runs) or \
+        any(_live(c.blocks) for b in blocks if isinstance(b, Table) for r in b.rows for c in r)
 
 
 def _norm(s):
@@ -257,23 +405,25 @@ def _lead(s):
     return m.group() if m else " ".join(s.split()[:2])
 
 
-def _units(doc):
-    """Top-level paragraphs and individual table rows, in reading order."""
+def _units(blocks, hf=False):
+    """Top-level paragraphs and individual table rows, in reading order. hf: a header/footer,
+    where page-number fields count as the same text in every PDF."""
     units = []
-    for b in doc.blocks:
+    for b in blocks:
         if isinstance(b, Table):
             for ri, row in enumerate(b.rows):
-                cells = [_norm(_text(c.blocks)) for c in row]
+                cells = [_norm(_text(c.blocks, hf)) for c in row]
                 prev = units[-1] if units else None
                 # unlabelled row = more of the previous row's value (wrapped, or pushed onto the next page)
                 if (ri == 0 or len(cells) == 2) and len(cells) > 1 and not cells[0] and prev \
                         and "row" in prev and len(prev["cells"]) == len(cells):
                     prev["cells"] = [_norm(a + " " + c) for a, c in zip(prev["cells"], cells)]
                     continue
-                units.append(dict(table=b, ri=ri, row=row, cells=cells, key=_key(_lead(cells[0] or " ".join(cells)))))
+                units.append(dict(table=b, ri=ri, row=row, cells=cells, key=_key(_lead(cells[0] or " ".join(cells))),
+                                  live=hf and any(_live(c.blocks) for c in row)))
         elif isinstance(b, Para):
-            t = _norm(b.text())
-            units.append(dict(para=b, cells=[t], key=_key(_lead(t))))
+            t = _norm("".join("#" if hf and r.kind == "field" else r.text for r in b.runs) if hf else b.text())
+            units.append(dict(para=b, cells=[t], key=_key(_lead(t)), live=hf and _live([b])))
     return units
 
 
