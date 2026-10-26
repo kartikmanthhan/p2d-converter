@@ -119,22 +119,24 @@ class _Part:
         rot, flip = orient[:2]
         bx, by = int(w_pt * 12700), int(h_pt * 12700)
         cx, cy = (by, bx) if rot in (90, 270) else (bx, by)  # the picture's own size, before turning
-        if len(orient) > 2:   # any other angle: the footprint is the turned picture's bounding box
+        tilted = len(orient) > 2
+        if tilted:   # any other angle: the footprint is the turned picture's bounding box
             cx, cy = round(orient[2] * 12700), round(orient[3] * 12700)
-            crop = None   # ponytail: the page-aligned clip does not map onto a tilted picture's sides
         dx, dy = (bx - cx) // 2, (by - cy) // 2   # turning happens about the centre
         src_rect = ""
         if crop:  # srcRect is in 1/1000ths of a percent of the source image
-            src_rect = '<a:srcRect l="%d" t="%d" r="%d" b="%d"/>' % tuple(int(v * 100000) for v in
-                                                                         _source_sides(crop, rot, flip))
+            sides = crop if tilted else _source_sides(crop, rot, flip)   # a tilted crop is already in its own terms
+            src_rect = '<a:srcRect l="%d" t="%d" r="%d" b="%d"/>' % tuple(int(v * 100000) for v in sides)
         if floating and pos:
+            page = floating == "page"
             head = ('<wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" '
-                    'relativeHeight="%d" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">'
+                    'relativeHeight="%d" behindDoc="%d" locked="0" layoutInCell="1" allowOverlap="1">'
                     '<wp:simplePos x="0" y="0"/>'
                     '<wp:positionH relativeFrom="page"><wp:posOffset>%d</wp:posOffset></wp:positionH>'
-                    '<wp:positionV relativeFrom="paragraph"><wp:posOffset>%d</wp:posOffset></wp:positionV>'
+                    '<wp:positionV relativeFrom="%s"><wp:posOffset>%d</wp:posOffset></wp:positionV>'
                     '<wp:extent cx="%d" cy="%d"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>'
-                    % (251658240 + n, int(pos[0] * 12700) + dx, int(yoff * 12700) + dy, cx, cy))
+                    % (251658240 + n, page, int(pos[0] * 12700) + dx, "page" if page else "paragraph",
+                       int((pos[1] if page else yoff) * 12700) + dy, cx, cy))
             tail = "</wp:anchor>"
         else:
             head = ('<wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="%d" cy="%d"/>' % (cx, cy)
@@ -142,14 +144,19 @@ class _Part:
                        if dx > 0 or dy > 0 else ""))
             tail = "</wp:inline>"
         xfrm = (' rot="%d"' % round(rot * 60000) if rot else "") + (' flipH="1"' if flip else "")
+        geom = '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+        if len(orient) > 4 and orient[4]:   # cut to the clip where it runs across the picture diagonally
+            pts = ['<a:pt x="%d" y="%d"/>' % (round(a * 100000), round(b * 100000)) for a, b in orient[4]]
+            geom = ('<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="r" b="b"/>'
+                    '<a:pathLst><a:path w="100000" h="100000"><a:moveTo>%s</a:moveTo>%s<a:close/></a:path>'
+                    '</a:pathLst></a:custGeom>' % (pts[0], "".join("<a:lnTo>%s</a:lnTo>" % q for q in pts[1:])))
         body = ('<wp:docPr id="%d" name="Picture %d"/>'
                 '<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr>'
                 '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
                 '<pic:pic><pic:nvPicPr><pic:cNvPr id="%d" name="%s"/><pic:cNvPicPr/></pic:nvPicPr>'
                 '<pic:blipFill><a:blip r:embed="%s"/>%s<a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
-                '<pic:spPr><a:xfrm%s><a:off x="0" y="0"/><a:ext cx="%d" cy="%d"/></a:xfrm>'
-                '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>'
-                '</a:graphicData></a:graphic>' % (n, n, n, name, rid, src_rect, xfrm, cx, cy))
+                '<pic:spPr><a:xfrm%s><a:off x="0" y="0"/><a:ext cx="%d" cy="%d"/></a:xfrm>%s</pic:spPr></pic:pic>'
+                '</a:graphicData></a:graphic>' % (n, n, n, name, rid, src_rect, xfrm, cx, cy, geom))
         return '<w:r><w:drawing>' + head + body + tail + '</w:drawing></w:r>'
 
     # -- blocks
@@ -202,19 +209,34 @@ class _Part:
 
     def vertical(self, p):
         """Sideways text outside a table: a text box written downwards ("vert") or upwards
-        ("vert270"), anchored at its page position in a paragraph that takes no room."""
+        ("vert270"), anchored at its page position in a paragraph that takes no room. Text turned
+        to another angle (also in a table cell) is an upright box turned about its centre."""
         wps = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
         x0, y0, x1, y1 = p.vbox
         para = ('<w:p><w:pPr><w:spacing w:before="0" w:after="0"/></w:pPr>%s</w:p>'
                 % "".join(self.run(r, r.fmt) for r in p.runs))
-        box = self._anchor(x0, 0.0, x1 - x0, y1 - y0, 1, wps, lambda cx, cy: (
-            '<wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="%d" cy="%d"/>'
+        if p.vert:
+            x, y, w, h, xfrm, vert = x0, y0, x1 - x0, y1 - y0, "", ("vert" if p.vert == "tbRl" else "vert270")
+        else:   # turned to another angle: the upright box, turned about its centre
+            cx_, cy_, w, h = p.rbox
+            x, y, xfrm, vert = cx_ - w / 2, cy_ - h / 2, ' rot="%d"' % round(p.rot * 60000), "horz"
+        in_cell = self.in_cell and p.fl is not None
+        if in_cell:   # Word places a box in a table cell from the cell: from its text column and this paragraph
+            x, y = x - p.fl, y - y0
+        box = self._anchor(x, y, w, h, 1, wps, lambda cx, cy: (
+            '<wps:wsp><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm%s><a:off x="0" y="0"/><a:ext cx="%d" cy="%d"/>'
             '</a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln>'
             '</wps:spPr><wps:txbx><w:txbxContent>%s</w:txbxContent></wps:txbx>'
             '<wps:bodyPr rot="0" vert="%s" wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" anchor="ctr">'
-            '<a:noAutofit/></wps:bodyPr></wps:wsp>' % (cx, cy, para, "vert" if p.vert == "tbRl" else "vert270")))
-        return ('<w:p><w:pPr>%s<w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr>%s</w:p>'
-                % ("<w:pageBreakBefore/>" if p.page_break else "", box))
+            '<a:noAutofit/></wps:bodyPr></wps:wsp>' % (xfrm, cx, cy, para, vert)))
+        line = 20
+        if in_cell:   # the cell keeps the text's height
+            box = box.replace('<wp:positionH relativeFrom="page">', '<wp:positionH relativeFrom="column">', 1)
+            line = max(20, tw(y1 - y0))
+        else:   # where it stands on the page (a margin note, a stamp), not after the text before it
+            box = box.replace('<wp:positionV relativeFrom="paragraph">', '<wp:positionV relativeFrom="page">', 1)
+        return ('<w:p><w:pPr>%s<w:spacing w:before="0" w:after="0" w:line="%d" w:lineRule="exact"/></w:pPr>%s</w:p>'
+                % ("<w:pageBreakBefore/>" if p.page_break else "", line, box))
 
     def frames(self, p):
         """Rectangles drawn around the page: outline shapes anchored to the page, behind the text,
@@ -256,10 +278,11 @@ class _Part:
                     '<w:ind w:left="%d" w:right="%d"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>'
                     % ("<w:pageBreakBefore/>" if p.page_break else "", min(96, max(2, int(round(thick * 8)))),
                        color, tw(p.before), tw(p.left), tw(p.right)))
-        if p.vert and p.vbox and not self.in_cell:
+        # sideways cell text is the cell's text direction; other angles are a turned text box
+        if (p.vert or p.rot) and p.vbox and (not self.in_cell or (p.rot and not p.vert)):
             return self.vertical(p)
         if p.float:  # anchor-only paragraph: takes (almost) no space in the flow
-            self.floating = True
+            self.floating = p.float   # "page": placed at its page position, behind the text
             try:
                 runs = "".join(self.run(r, None) for r in p.runs)
             finally:
@@ -436,12 +459,19 @@ def _styles(doc):
 def _numbering(doc):
     abstract, nums = [], []
     for ch, num_id in sorted(doc.bullets.items(), key=lambda kv: kv[1]):
-        # a bullet character, or ("num", format, level text, start value, serial) for a numbered list
-        fmt, text, start = ("bullet", ch, 1) if isinstance(ch, str) else ch[1:4]
+        # a bullet character; ("num", format, level text, start value, serial) for a numbered list;
+        # ("outline", 9 level texts, 9 start values, serial) for '2.3.4'-style multi-level numbers
+        if isinstance(ch, tuple) and ch[0] == "outline":
+            levels = [("decimal", ch[1][i], ch[2][i]) for i in range(9)]
+        else:
+            fmt, text, start = ("bullet", ch, 1) if isinstance(ch, str) else ch[1:4]
+            levels = [(fmt, text.replace("%1", "%%%d" % (i + 1)), start) for i in range(9)]
+        # the number followed by a space (as printed) rather than a tab
+        suff = '<w:suff w:val="space"/>' if isinstance(ch, tuple) and ch[-1] == "space" else ""
         lvls = "".join(
-            '<w:lvl w:ilvl="%d"><w:start w:val="%d"/><w:numFmt w:val="%s"/><w:lvlText w:val=%s/>'
+            '<w:lvl w:ilvl="%d"><w:start w:val="%d"/><w:numFmt w:val="%s"/>%s<w:lvlText w:val=%s/>'
             '<w:lvlJc w:val="left"/><w:pPr><w:ind w:left="%d" w:hanging="360"/></w:pPr></w:lvl>'
-            % (i, start, fmt, quoteattr(text.replace("%1", "%%%d" % (i + 1))), 720 * (i + 1)) for i in range(9))
+            % (i, start, fmt, suff, quoteattr(text), 720 * (i + 1)) for i, (fmt, text, start) in enumerate(levels))
         abstract.append('<w:abstractNum w:abstractNumId="%d"><w:multiLevelType w:val="hybridMultilevel"/>%s'
                         '</w:abstractNum>' % (num_id, lvls))
         nums.append('<w:num w:numId="%d"><w:abstractNumId w:val="%d"/></w:num>' % (num_id, num_id))

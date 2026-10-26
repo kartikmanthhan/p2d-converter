@@ -190,24 +190,27 @@ class Interpreter:
                 px0, py = self._page_pt(min(x_start, x_end), y_start)
                 px1, _ = self._page_pt(max(x_start, x_end), y_start)
                 mcid, art = cur_mc()
-                angle, box = 0, None
+                angle, box, base = 0, None, None
                 if not upright:   # which way the baseline runs on the page (page y grows down)
                     (sx, sy), (ex, ey), (ux, uy) = (self._page_pt(*apply(trm0, *pt)) for pt in ((0, 0), (1, 0), (0, 1)))
                     a = math.degrees(math.atan2(ey - sy, ex - sx)) % 360
                     q = round(a / 90) % 4 * 90
-                    if q in (90, 270) and abs((a - q + 180) % 360 - 180) < 5:
-                        angle = q
+                    off = abs((a - q + 180) % 360 - 180)
+                    if (q in (90, 270) and off < 5) or abs((a + 180) % 360 - 180) >= 3:
+                        # sideways (a quarter turn) or turned to any other angle (not just a scan's skew)
+                        angle = q if q in (90, 270) and off < 5 else round(a) % 360
                         ux, uy = ux - sx, uy - sy   # one em "up" from the baseline
                         (tx, ty) = self._page_pt(*apply(trm1, 0, 0))
                         xs = [sx + 0.8 * ux, sx - 0.25 * ux, tx + 0.8 * ux, tx - 0.25 * ux]
                         ys = [sy + 0.8 * uy, sy - 0.25 * uy, ty + 0.8 * uy, ty - 0.25 * uy]
                         box = (min(xs), min(ys), max(xs), max(ys))
+                        base = (sx, sy, tx, ty)
                         # as a line: its column across, its middle as the baseline position
                         px0, px1, py = box[0], box[2], (box[1] + box[3]) / 2 + 0.3 * vscale
                 out.spans.append(Span(text=s, x0=px0, x1=px1, y=py, size=round(vscale, 2), font=f,
                                       color=gs.fill, mcid=mcid, art=art, page=self.page_index,
                                       space_w=space_w * (vscale / fs if fs else 1), seq=self._next(),
-                                      angle=angle, box=box))
+                                      angle=angle, box=box, base=base))
 
             for it in items:
                 if isinstance(it, (int, float)):

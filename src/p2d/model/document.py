@@ -38,6 +38,8 @@ class Para:
         self.right = 0.0
         self.vert = None     # sideways text: "tbRl" reads downwards, "btLr" upwards
         self.vbox = None     # its (x0, y0, x1, y1) on the page
+        self.rot = None      # text turned to another angle: clockwise degrees
+        self.rbox = None     # its text box: (centre x, centre y, length, height) on the page
         self.page0 = self.page1 = 0
 
     def text(self):

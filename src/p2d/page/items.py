@@ -3,15 +3,16 @@
 
 class Span:
     __slots__ = ("text", "x0", "x1", "y", "size", "font", "color", "mcid", "art", "page", "underline", "space_w", "seq",
-                 "angle", "box")
+                 "angle", "box", "base")
 
-    def __init__(self, *, text, x0, x1, y, size, font, color, mcid, art, page, space_w, seq, angle=0, box=None):
+    def __init__(self, *, text, x0, x1, y, size, font, color, mcid, art, page, space_w, seq, angle=0, box=None, base=None):
         self.text, self.x0, self.x1, self.y, self.size, self.font = text, x0, x1, y, size, font
         self.color, self.mcid, self.art, self.page, self.space_w, self.seq = color, mcid, art, page, space_w, seq
         self.underline = False
         # sideways text: 90 runs down the page, 270 runs up (clockwise degrees); box = its
         # (x0, y0, x1, y1) on the page, as x0/x1/y only describe a horizontal line
         self.angle, self.box = angle, box
+        self.base = base   # turned text: its baseline (x0, y0, x1, y1) on the page
 
     @property
     def ix0(self):  # ink extent: leading/trailing spaces excluded

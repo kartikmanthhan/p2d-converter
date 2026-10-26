@@ -1,5 +1,6 @@
 """Layout helpers shared, unchanged, by the tagged and untagged converters."""
 import collections
+import math
 import re
 
 from ..model import Document, Fmt, Para, Run, image_data
@@ -22,8 +23,10 @@ def _lines(spans):
         if lines and (s.angle or lines[-1][-1].angle):
             # sideways text never joins a horizontal line; its pieces join along their column
             last = lines[-1][-1]
-            if s.angle == last.angle and s.page == last.page and abs(s.x0 - last.x0) < 0.5 * s.size \
-                    and s.box[1] - last.box[3] < s.size and last.box[1] - s.box[3] < s.size:
+            if s.angle == last.angle and s.page == last.page and (
+                    (s.angle in (90, 270) and abs(s.x0 - last.x0) < 0.5 * s.size
+                     and s.box[1] - last.box[3] < s.size and last.box[1] - s.box[3] < s.size)
+                    or (s.angle not in (90, 270) and _along_gap(last, s) < 1.5 * s.size)):
                 lines[-1].append(s)
             else:
                 lines.append([s])
@@ -49,6 +52,7 @@ class Builder:
         self.out = out
         self.pc = page_contents
         self._ul = {}
+        self._vlines = {}   # page -> vertical rules (x, y0, y1)
         self.regions = {}   # id(image placement) -> overlay region drawn on top of it
         self.stacked = {}   # id(image placement) -> pictures drawn on top of it
 
@@ -73,6 +77,21 @@ class Builder:
             if x0 - 1 <= cx <= x1 + 1 and y0 - 1 <= cy <= y1 + 1:
                 return uri
         return None
+
+    def _line_between(self, a, b):
+        """A vertical line drawn between two spans of a line: they sit in different columns."""
+        if a.page != b.page or b.x0 - a.x1 < 1:
+            return False
+        y = a.y - 0.3 * a.size
+        return any(a.x1 - 1 <= x <= b.x0 + 1 and y0 <= y <= y1 for x, y0, y1 in self._vrules(a.page))
+
+    def _vrules(self, page):
+        """Vertical lines drawn on a page: (x, y0, y1)."""
+        vs = self._vlines.get(page)
+        if vs is None:
+            vs = self._vlines[page] = [((x0 + x1) / 2, y0, y1) for x0, y0, x1, y1, _, _ in self.pc[page].rects
+                                       if x1 - x0 <= 2.5 and y1 - y0 > 4]
+        return vs
 
     def runs_from_spans(self, spans):
         runs = []
@@ -100,19 +119,20 @@ class Builder:
                     elif s.y > base_y + 0.1 * base_size:
                         vert = "subscript"
                 fmt = _fmt(s, self._is_underlined(s), vert)._replace(link=self._link(s))
-                if prev_s is not None and s.angle:   # next piece down/up the same sideways line
-                    gap = s.box[1] - prev_s.box[3] if s.angle == 90 else prev_s.box[1] - s.box[3]
+                if prev_s is not None and s.angle:   # next piece along the same sideways/turned line
+                    gap = (s.box[1] - prev_s.box[3] if s.angle == 90 else prev_s.box[1] - s.box[3]
+                           if s.angle == 270 else _along_gap(prev_s, s))
                     if gap > 0.2 * s.size and not prev_s.text[-1:].isspace() and not s.text[:1].isspace():
                         add(" ", fmt)
                 elif prev_s is not None:
                     gap = s.x0 - prev_s.x1
                     sw = max(prev_s.space_w, 1.0)
                     if not prev_s.text[-1:].isspace() and not s.text[:1].isspace():
-                        if gap > max(4 * sw, 12):
+                        if gap > max(4 * sw, 12) or self._line_between(prev_s, s):
                             runs.append(Run(kind="tab", extra=s.ix0))
                         elif gap > max(0.3 * sw, 0.8):
                             add(" ", fmt)
-                    elif gap > max(3 * sw, 10) and s.text.strip():
+                    elif (gap > max(3 * sw, 10) or self._line_between(prev_s, s)) and s.text.strip():
                         runs.append(Run(kind="tab", extra=s.ix0))
                 add(s.text, fmt)
                 prev_s = s
@@ -135,9 +155,21 @@ class Builder:
         p = Para(runs, style)
         self._geometry(p, all_spans, frame, body_x=(spans[0].x0 if label and spans else None))
         ink = [s for s in all_spans if s.text.strip()]
-        if ink and all(s.angle == ink[0].angle for s in ink) and ink[0].angle in (90, 270):
-            p.vert = "tbRl" if ink[0].angle == 90 else "btLr"
+        if ink and all(s.angle == ink[0].angle for s in ink) and ink[0].angle:
             p.vbox = tuple(f(s.box[k] for s in ink) for k, f in enumerate((min, min, max, max)))
+            if ink[0].angle in (90, 270):
+                p.vert = "tbRl" if ink[0].angle == 90 else "btLr"
+            elif all(s.base for s in ink):   # turned to another angle: a text box turned the same way
+                t = math.radians(ink[0].angle)
+                ux, uy = math.cos(t), math.sin(t)
+                along = [x * ux + y * uy for s in ink for x, y in (s.base[:2], s.base[2:])]
+                x0, y0 = ink[0].base[:2]
+                lo, hi = min(along), max(along)
+                size = max(s.size for s in ink)
+                # the line's middle along its baseline, lifted to the middle of the text's height
+                mx = x0 + ((lo + hi) / 2 - (x0 * ux + y0 * uy)) * ux + 0.275 * size * uy
+                my = y0 + ((lo + hi) / 2 - (x0 * ux + y0 * uy)) * uy - 0.275 * size * ux
+                p.rot, p.rbox = ink[0].angle, (mx, my, hi - lo + 0.3 * size, 1.25 * size)
         if leader:  # table-of-contents line: right tab with dot leader at the right margin
             p.rtab = p.fw
             if p.align == "both":
@@ -233,8 +265,15 @@ class Builder:
                 continue
             fw, fh = pic.x1 - pic.x0, pic.y1 - pic.y0
             crop = ((vx0 - pic.x0) / fw, (vy0 - pic.y0) / fh, (pic.x1 - vx1) / fw, (pic.y1 - vy1) / fh)
+            orient = pic.orient
+            if len(orient) > 2:   # tilted: crop in the picture's own coordinates
+                tilt = _tilted(pic, crop)
+                if tilt is None:
+                    continue
+                (vx0, vy0, vx1, vy1), crop, orient = tilt
+                crop = crop or (0, 0, 0, 0)
             items.append(("img", vx0, vy0, vx1 - vx0, vy1 - vy0, z,
-                          (data[0], data[1], crop if max(crop) > 0.005 else None, pic.orient)))
+                          (data[0], data[1], crop if max(crop) > 0.005 else None, orient)))
         return self._group_para(box, items, paths, texts, im.page)
 
     def _group_para(self, box, items, paths, texts, page):
@@ -272,6 +311,71 @@ class Builder:
         p.page0 = p.page1 = page
         return p
 
+
+def _along_gap(a, b):
+    """Distance between two pieces of one turned line, along it (negative when they overlap)."""
+    if not (a.base and b.base):
+        return 0.0
+    t = math.radians(a.angle)
+    ux, uy = math.cos(t), math.sin(t)
+    pa = sorted(x * ux + y * uy for x, y in (a.base[:2], a.base[2:]))
+    pb = sorted(x * ux + y * uy for x, y in (b.base[:2], b.base[2:]))
+    across = abs((b.base[0] - a.base[0]) * -uy + (b.base[1] - a.base[1]) * ux)
+    if across > 0.6 * max(a.size, b.size):   # a different line of turned text
+        return 1e9
+    return max(pb[0] - pa[1], pa[0] - pb[1])
+
+
+def _tilted(pic, crop):
+    """A picture drawn at an angle other than a quarter turn: its clipping box (upright on the
+    page) mapped into the picture's own coordinates. Returns (visible box on the page, crop of the
+    source image, orient with the visible own size and the visible outline), or None when nothing
+    of it shows. The crop is the box around the visible part; the outline (points 0..1 within that
+    box) cuts the picture to the clip where it runs across it diagonally."""
+    ang, flip, W, H = pic.orient
+    if not pic.clip or max(crop) <= 0.005:
+        return (pic.x0, pic.y0, pic.x1, pic.y1), None, pic.orient
+    t = math.radians(ang)
+    ux, uy, vx, vy = math.cos(t), math.sin(t), -math.sin(t), math.cos(t)   # picture x / y axes on the page
+    cx, cy = (pic.x0 + pic.x1) / 2, (pic.y0 + pic.y1) / 2
+    pts = []
+    for x, y in ((pic.clip[0], pic.clip[1]), (pic.clip[2], pic.clip[1]), (pic.clip[0], pic.clip[3]), (pic.clip[2], pic.clip[3])):
+        a = ((x - cx) * ux + (y - cy) * uy) / W + 0.5
+        b = ((x - cx) * vx + (y - cy) * vy) / H + 0.5
+        pts.append((1 - a if flip else a, b))
+    poly = _clip_to_unit([pts[0], pts[1], pts[3], pts[2]])   # the clip's corners in order around it
+    if len(poly) < 3:
+        return None
+    l, r = min(p[0] for p in poly), 1 - max(p[0] for p in poly)
+    top, bot = min(p[1] for p in poly), 1 - max(p[1] for p in poly)
+    if l + r >= 0.99 or top + bot >= 0.99:
+        return None
+    outline = [((a - l) / (1 - l - r), (b - top) / (1 - top - bot)) for a, b in poly]
+    if all(min(abs(a - round(a)), abs(b - round(b))) < 0.01 for a, b in outline) and len(outline) == 4:
+        outline = None   # the clip runs along the picture's edges: the crop says it all
+    w, h = W * (1 - l - r), H * (1 - top - bot)
+    ac, bc = (l + 1 - r) / 2, (top + 1 - bot) / 2
+    ac = 1 - ac if flip else ac
+    mx, my = cx + (ac - 0.5) * W * ux + (bc - 0.5) * H * vx, cy + (ac - 0.5) * W * uy + (bc - 0.5) * H * vy
+    ex = (w * abs(ux) + h * abs(uy)) / 2
+    ey = (w * abs(uy) + h * abs(ux)) / 2
+    return (mx - ex, my - ey, mx + ex, my + ey), (l, top, r, bot), (ang, flip, w, h, outline)
+
+
+def _clip_to_unit(poly):
+    """A polygon clipped to the unit square (Sutherland-Hodgman, one side at a time)."""
+    for axis, bound, sign in ((0, 0.0, 1), (0, 1.0, -1), (1, 0.0, 1), (1, 1.0, -1)):
+        inside = lambda pt: sign * (pt[axis] - bound) >= 0
+        out = []
+        for i, p in enumerate(poly):
+            q = poly[i - 1]
+            if inside(p) != inside(q):   # the edge q-p crosses this side: add the crossing point
+                t = (bound - q[axis]) / (p[axis] - q[axis])
+                out.append((q[0] + t * (p[0] - q[0]), q[1] + t * (p[1] - q[1])))
+            if inside(p):
+                out.append(p)
+        poly = out
+    return poly
 
 def _side_by_side(a, b):
     """Blocks on the same page that overlap vertically but not horizontally."""

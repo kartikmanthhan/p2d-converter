@@ -20,6 +20,7 @@ from .common import (
     _side_by_side,
     _spacing,
     _text_right,
+    _tilted,
 )
 from .headers import _PAGE_NO, _split_numbers, fill_headers
 from .roles import INLINE_TAGS, PARA_TAGS, STANDARD
@@ -34,6 +35,7 @@ class TaggedConverter(TablesMixin, Builder):
         self.root = st
         self.rolemap = pdf.r(st, "RoleMap", {}) or {}
         self.hoisted = []
+        self.used_mc = set()   # (page, MCID) pairs the structure tree points to
         claimed = set()
         for pc in page_contents:
             claimed |= self._claim_overlays(pc)
@@ -138,11 +140,13 @@ class TaggedConverter(TablesMixin, Builder):
             kr = self.pdf.resolve(k)
             if isinstance(kr, int):
                 out += self.mc.get((page, kr), [])
+                self.used_mc.add((page, kr))
             elif isinstance(kr, dict):
                 t = kr.get("Type")
                 if t == "MCR":
                     pp = self.pg(kr, page)
                     out += self.mc.get((pp, kr.get("MCID")), [])
+                    self.used_mc.add((pp, kr.get("MCID")))
                 elif t == "OBJR":
                     continue
                 elif "S" in kr:
@@ -168,8 +172,132 @@ class TaggedConverter(TablesMixin, Builder):
             el = self.pdf.resolve(k)
             if isinstance(el, dict):
                 self.block(el, blocks, 0, None, 0)
+        blocks += self._orphans()
+        blocks = self._ruled_columns(blocks)
         vf = [self.group(None, None, v, None) for v in self.vfigs]
         return _drop_inner_blanks(_join_split_tables(_reading_order(blocks + vf + self._rules(blocks), side_tables=True)))
+
+    def _orphans(self):
+        """Marked content no structure element points to (broken tags, e.g. in a PDF put together
+        from several documents) would be lost: one paragraph per line group, placed by position."""
+        out = []
+        by_page = collections.defaultdict(list)
+        for (pg, mcid), items in self.mc.items():
+            if (pg, mcid) not in self.used_mc and any(not hasattr(i, "text") or i.text.strip() for i in items):
+                by_page[pg].append(items)
+        for pg, groups in sorted(by_page.items()):
+            groups.sort(key=lambda g: min(i.seq for i in g))
+            merged = []   # marked-content runs on one line (a list label and its text) make one paragraph
+            for g in groups:
+                ys = {round(i.y) for i in g if hasattr(i, "text")}
+                prev = merged[-1] if merged else None
+                if prev is not None and ys and any(abs(y - round(i.y)) <= 2 for y in ys for i in prev if hasattr(i, "text")):
+                    prev += g
+                else:
+                    merged.append(list(g))
+            for g in merged:
+                self.emit_items(sorted(g, key=lambda i: i.seq), out, None, "Normal")
+        return out
+
+    def _ruled_columns(self, blocks):
+        """Forms drawn as columns of vertical lines with no horizontal ones, whose rows the tags
+        give as plain paragraphs ('1 <tab> Sl No'): a table with those columns, one row per line,
+        sideways text merged down the rows it spans, and the drawn lines as cell sides."""
+        pages = collections.defaultdict(list)
+        for b in blocks:
+            pages[b.page0].append(b)
+        out = list(blocks)
+        for pg, bl in pages.items():
+            if pg >= len(self.pc) or any(isinstance(b, Table) for b in bl):
+                continue
+            rects = self.pc[pg].rects
+            vs = [((x0 + x1) / 2, y0, y1) for x0, y0, x1, y1, c, _ in rects
+                  if x1 - x0 <= 2.5 and y1 - y0 >= 60 and (c or "000000") != "FFFFFF"]
+            xs = []
+            for x, y0, y1 in sorted(vs):
+                if xs and x - xs[-1][0] <= 3:
+                    xs[-1][1:] = [min(xs[-1][1], y0), max(xs[-1][2], y1)]
+                else:
+                    xs.append([x, y0, y1])
+            if len(xs) < 3:
+                continue
+            X0, X1 = xs[0][0], xs[-1][0]
+            Y0, Y1 = min(v[1] for v in xs), max(v[2] for v in xs)
+            if any(y1 - y0 <= 2.5 and x1 - x0 > 20 and Y0 + 2 < (y0 + y1) / 2 < Y1 - 2 and x0 < X1 and x1 > X0
+                   for x0, y0, x1, y1, _, _ in rects):
+                continue   # horizontal lines inside: a ruled grid, not this kind of form
+            box = lambda b: b.vbox or (b.x0, b.top, b.x1, b.bottom)
+            members = [b for b in bl if isinstance(b, Para) and _inked(b) and b.x0 is not None and b.page1 == pg
+                       and not (b.float or b.group or b.rule) and X0 - 2 <= box(b)[0] and box(b)[2] <= X1 + 2
+                       and Y0 - 4 <= box(b)[1] and box(b)[3] <= Y1 + 4]
+            flat = [b for b in members if not b.vert]
+            if len(flat) < 3:
+                continue
+            cols = [v[0] for v in xs]
+            col_of = lambda x: max(0, min(len(cols) - 2, max(k for k, c in enumerate(cols) if c <= x + 2) if x + 2 >= cols[0] else 0))
+            rows = []   # [top, bottom, {col: runs}]
+            for b in sorted(flat, key=lambda b: b.top):
+                segs, x, cur = [], b.x0, []
+                for r in b.runs:
+                    if r.kind == "tab" and isinstance(r.extra, (int, float)):
+                        segs.append((x, cur))
+                        x, cur = r.extra, []
+                    else:
+                        cur.append(r)
+                segs.append((x, cur))
+                if rows and b.top < rows[-1][1] - 2:
+                    row = rows[-1]
+                    row[1] = max(row[1], b.bottom)
+                else:
+                    row = [b.top, b.bottom, {}]
+                    rows.append(row)
+                for x, runs in segs:
+                    runs = _lstrip_runs(runs)
+                    if runs:
+                        row[2].setdefault(col_of(x), []).append((b, runs))
+            ncol = len(cols) - 1
+            grid = [[None] * ncol for _ in rows]
+            for r, (top, bottom, cells) in enumerate(rows):
+                for c, parts in cells.items():
+                    paras = []
+                    for src, runs in parts:
+                        q = Para(runs, src.style)
+                        q.fl, q.fw = cols[c] + 2, cols[c + 1] - cols[c] - 4
+                        q.top, q.bottom, q.x0, q.x1, q.page0, q.page1 = src.top, src.bottom, cols[c] + 2, cols[c + 1] - 2, pg, pg
+                        q.line, q.y_first, q.y_last = src.line, src.y_first, src.y_last
+                        paras.append(q)
+                    grid[r][c] = Cell(paras, 1)
+            for b in members:   # sideways text: merged down the rows it covers
+                if not b.vert:
+                    continue
+                x0, y0, x1, y1 = b.vbox
+                c = col_of((x0 + x1) / 2)
+                span = [r for r, row in enumerate(rows) if y0 - 2 <= (row[0] + row[1]) / 2 <= y1 + 2]
+                if not span or any(grid[r][c] for r in span):
+                    continue
+                b.fl, b.fw, b.left, b.first = cols[c] + 2, cols[c + 1] - cols[c] - 4, 0.0, 0.0
+                grid[span[0]][c] = Cell([b], 1, "restart" if len(span) > 1 else None)
+                for r in span[1:]:
+                    grid[r][c] = Cell([], 1, "continue")
+            used = {id(p) for row in grid for cell in row if cell for p in cell.blocks if p.vert} | {id(b) for b in flat}
+            line = (lambda c, w: (c or "000000", max(w, 0.5)))
+            for r, (top, bottom, _) in enumerate(rows):
+                mid = (top + bottom) / 2
+                for c in range(ncol):
+                    cell = grid[r][c] = grid[r][c] or Cell([], 1)
+                    side = lambda x: next((line(col, x1 - x0) for x0, y0, x1, y1, col, _ in rects if x1 - x0 <= 2.5
+                                           and abs((x0 + x1) / 2 - x) < 3 and y0 - 2 <= mid <= y1 + 2), None)
+                    cell.borders = {"left": side(cols[c]), "right": side(cols[c + 1])}
+            fl = self.out.frame(pg)[0]
+            t = Table(grid, [cols[k + 1] - cols[k] for k in range(ncol)], 0, max(0.0, cols[0] - fl), set())
+            t.pad, t.page_left = 2.0, fl
+            t.row_h = [rows[k + 1][0] - rows[k][0] if k + 1 < len(rows) else rows[k][1] - rows[k][0] + 4 for k in range(len(rows))]
+            t.top, t.bottom, t.x0, t.x1 = rows[0][0], max(Y1, rows[-1][1]), cols[0], cols[-1]
+            t.page0 = t.page1 = pg
+            first = min(out.index(b) for b in members if id(b) in used)
+            out = [b for b in out if id(b) not in used]
+            out.insert(min(first, len(out)), t)
+        return out
 
     # -- block-level walk
     def block(self, el, out, page, frame, depth):
@@ -363,6 +491,13 @@ class TaggedConverter(TablesMixin, Builder):
                 continue
             fw, fh = im.x1 - im.x0, im.y1 - im.y0
             crop = ((vx0 - im.x0) / fw, (vy0 - im.y0) / fh, (im.x1 - vx1) / fw, (im.y1 - vy1) / fh)
+            orient = im.orient
+            if len(orient) > 2:   # tilted: crop in the picture's own coordinates
+                tilt = _tilted(im, crop)
+                if tilt is None:
+                    continue
+                (vx0, vy0, vx1, vy1), crop, orient = tilt
+                crop = crop or (0, 0, 0, 0)
             w, h = vx1 - vx0, vy1 - vy0
             if w > fr - fl:
                 h, w = h * (fr - fl) / w, fr - fl
@@ -371,7 +506,7 @@ class TaggedConverter(TablesMixin, Builder):
             if h > tall:
                 w, h = w * tall / h, tall
             runs.append(Run(kind="img", extra=(res[0], res[1], w, h, (vx0, vy0),
-                                                crop if max(crop) > 0.005 else None, im.orient)))
+                                                crop if max(crop) > 0.005 else None, orient)))
         if not runs:
             return
         p = Para(runs)
@@ -528,12 +663,16 @@ def _side_tables(bl):
     comps = collections.defaultdict(list)
     for i, b in enumerate(flow):
         comps[find(i)].append(b)
+    taken = set()   # ids of paragraphs already placed in a table built here
     for members in comps.values():
         if len(members) < 2:
             continue
-        # pull in paragraphs lying inside the component's vertical band (e.g. 'Name:' lines)
+        # pull in paragraphs lying inside the component's vertical band (e.g. 'Name:' lines),
+        # but none another side-by-side table already holds (bands can overlap)
         top, bottom = min(b.top for b in members), max(b.bottom for b in members)
-        members = [b for b in flow if b in members or (top - 1 <= b.top and b.bottom <= bottom + 1)]
+        members = [b for b in flow if id(b) not in taken and (b in members or (top - 1 <= b.top and b.bottom <= bottom + 1))]
+        if len(members) < 2:
+            continue
         cols = []
         for b in sorted(members, key=lambda b: b.x0):
             c = next((c for c in cols if b.x0 < c[1] - 2 and b.x1 > c[0] + 2), None)
@@ -577,6 +716,7 @@ def _side_tables(bl):
         t.top, t.bottom, t.x0, t.x1 = top, bottom, edges[0], edges[-1]
         t.page0 = t.page1 = members[0].page0
         first = min(bl.index(b) for b in members)
+        taken.update(id(b) for b in members)
         t.page_break = any(b.page_break for b in members)
         rest = [b for b in bl if b not in members]
         rest.insert(min(first, len(rest)), t)
