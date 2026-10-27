@@ -179,13 +179,25 @@ class Builder:
     def _stack_images(self, pc):
         """Pictures drawn over most of an earlier one at least as large (the layers of a
         mixed-raster scan, a logo on a photo) are taken out of pc.images and drawn with it.
-        A picture an opaque one is drawn right over is hidden and dropped."""
+        A picture an opaque one is drawn right over is hidden and dropped. Scans stored as a stack
+        of strips (bands of the same width, each starting where the one before ends) are drawn
+        as one picture too: the first strip carries the others."""
         def opaque(im):
             d = im.stream.dict
             return not any(k in d for k in ("SMask", "Mask", "ImageMask", "IM"))
 
-        keep, base_of, hidden = [], {}, set()
+        strip_of, prev = {}, None
         for im in sorted(pc.images, key=lambda i: i.seq):
+            if (prev is not None and im.art is None and prev.art is None and im.x1 - im.x0 > 50
+                    and abs(im.x0 - prev.x0) < 1.5 and abs(im.x1 - prev.x1) < 1.5
+                    and (abs(im.y0 - prev.y1) < 1.5 or abs(im.y1 - prev.y0) < 1.5)):
+                root = strip_of.get(id(prev), prev)
+                strip_of[id(im)] = root
+                self.stacked.setdefault(id(root), []).append(im)
+            prev = im
+
+        keep, base_of, hidden = [], dict(strip_of), set()
+        for im in sorted((i for i in pc.images if id(i) not in strip_of), key=lambda i: i.seq):
             area = (im.x1 - im.x0) * (im.y1 - im.y0)
             if opaque(im) and im.clip is None:
                 for b in keep:
@@ -218,6 +230,8 @@ class Builder:
             x0, y0, x1, y1 = im.x0, im.y0, im.x1, im.y1
             if im.clip:
                 x0, y0, x1, y1 = max(x0, im.clip[0]), max(y0, im.clip[1]), min(x1, im.clip[2]), min(y1, im.clip[3])
+            for o in self.stacked.get(id(im), []):  # strips below or above it
+                x0, y0, x1, y1 = min(x0, o.x0), min(y0, o.y0), max(x1, o.x1), max(y1, o.y1)
             if x1 - x0 < 30 or y1 - y0 < 30:
                 continue
             ex = (x0 - 12, y0 - 12, x1 + 12, y1 + 12)

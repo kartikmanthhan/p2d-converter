@@ -28,7 +28,9 @@ class UntaggedConverter(Builder):
     """Untagged PDFs: lines/paragraphs/headings/bullets from geometry, tables from
     drawn grids. ponytail: borderless tables (columns only by alignment) stay tabbed text."""
 
-    def convert(self):
+    def convert(self, only=None):
+        """Blocks of every page, or with `only` (a set of page indices) of just those pages: the
+        pages of a tagged PDF that carry no tags (see tagged.build_document)."""
         blocks = []
         body_size = self.out.normal.size
         bands = getattr(self.out, "hf_bands", None)
@@ -36,6 +38,8 @@ class UntaggedConverter(Builder):
         lists = []   # numbered lists still open: dicts of fmt, text, x, next value, numId
         outlines = {}   # the open outline-numbered list (1.1, 1.2, 2.3.4 ...): numId, counters, level texts
         for pi, pc in enumerate(self.pc):
+            if only is not None and pi not in only:
+                continue
             claimed = self._claim_overlays(pc)
             items = [s for s in pc.spans if s.art is None and s.text and id(s) not in claimed]
             hb, ft = bands[pi] if bands else (0.0, pc.page.height)
@@ -636,8 +640,12 @@ def _bullet(spans):
     c = t[:1]
     if c not in BULLET_CHARS:
         return None
-    if c in _LETTER_BULLETS and not t[1:2].isspace() and (t[1:] or i + 1 == len(spans)):
-        return None
+    if c in _LETTER_BULLETS and not t[1:2].isspace():
+        if t[1:] or i + 1 == len(spans):
+            return None
+        nxt = spans[i + 1]   # text set one glyph per span: the "o" of "obligations" runs on into its word
+        if nxt.text[:1].isalnum() and nxt.x0 - spans[i].x1 < 0.3 * spans[i].size:
+            return None
     return c
 
 
@@ -915,6 +923,29 @@ def _glyph_rules(spans, rects):
     bars = [s for s in spans if s.text.strip() in _BAR and not s.angle]
     if not bars:
         return [], set()
+    rows = collections.defaultdict(list)   # baseline -> its spans, left to right
+    for sp in spans:
+        if sp.text.strip() and not sp.angle:
+            rows[round(sp.y)].append(sp)
+    for row in rows.values():
+        row.sort(key=lambda sp: sp.x0)
+
+    def in_word(s):
+        """Text set one glyph per span: the 'l' of "Total" sits right against the letters around it."""
+        row = rows[round(s.y)]
+        i = row.index(s)
+        for step in (-1, 1):
+            cur, j = s, i + step
+            while 0 <= j < len(row):
+                n = row[j]
+                if (n.x0 - cur.x1 if step > 0 else cur.x0 - n.x1) > 0.3 * s.size:
+                    break
+                if any(ch.isalnum() and ch not in _BAR for ch in n.text):
+                    return True
+                cur, j = n, j + step
+        return False
+
+    bars = [s for s in bars if not in_word(s)]
     vx = [((x0 + x1) / 2, y0, y1) for x0, y0, x1, y1, _, _ in rects if x1 - x0 <= 2.5 and y1 - y0 > 2]
     hy = [((y0 + y1) / 2, x0, x1) for x0, y0, x1, y1, _, _ in rects if y1 - y0 <= 2.5 and x1 - x0 > 2]
     out, used = [], set()

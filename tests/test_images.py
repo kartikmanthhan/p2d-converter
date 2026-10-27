@@ -154,3 +154,12 @@ def test_layers_of_a_scan_are_stacked_and_hidden_pictures_dropped():
     media = [n for n in z.namelist() if n.startswith("word/media/")]
     assert len(media) == 2, "the picture drawn over is not kept"
     assert any(png_info(z.read(n))[1] == bytes.fromhex("0000FF") * 2 for n in media), "layer in its fill color"
+
+
+def test_strips_of_a_scan_stay_one_picture():
+    # a scan stored as two bands, one below the other: drawn as one group, not two separate pictures
+    content = b"q 300 0 0 100 100 600 cm /Im Do Q q 300 0 0 100 100 500 cm /Im Do Q"
+    z = zipfile.ZipFile(io.BytesIO(p2d.convert_bytes(page_pdf(content, XOBJ, extra_objs=IMG_OBJ))))
+    paras = re.findall(r"<w:p[ >].*?</w:p>", z.read("word/document.xml").decode(), re.S)
+    pictures = [p for p in paras if "<w:drawing>" in p]
+    assert len(pictures) == 1 and pictures[0].count("<pic:pic>") == 2

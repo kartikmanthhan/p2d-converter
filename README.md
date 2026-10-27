@@ -67,7 +67,9 @@ and raise `p2d.PDFError` for files that cannot be converted.
   recognised, tables are reconstructed from their drawn grid lines or, without lines, from
   columns of text that line up, and repeated page content becomes headers and footers.
 
-The right strategy is chosen automatically for every file.
+The right strategy is chosen automatically for every file. A tagged PDF with untagged parts
+(scanned pages or other documents merged into it) gets both: its tagged pages are converted
+from their structure, the rest from their layout, and pictures outside the structure are kept.
 
 ### Text and formatting
 
@@ -115,7 +117,8 @@ The right strategy is chosen automatically for every file.
 - JPEG, JPEG 2000 and lossless images, in grey, RGB, CMYK and palette colour
 - Transparency (soft masks, stencil masks and colour-key masks), also on JPEG pictures
 - Black-and-white scans compressed as fax (CCITT Group 3 and Group 4) or JBIG2
-- Layered scans, where text, stamps and signatures sit on separate layers over a background
+- Layered scans, where text, stamps and signatures sit on separate layers over a background, and
+  scans stored as a stack of strips, kept together as one picture
 - Cropping, positioning and mirroring as on the page; rotation at any angle, with a picture cut
   to its clip even where the clip runs across a turned picture diagonally
 - Shapes, callouts and text drawn over a picture, kept together with it
@@ -200,6 +203,8 @@ double-click the line between two pages to turn it off.
   stored again as RGB JPEGs at quality 90; lossless JPEG 2000 images are kept exact, as PNG.
 - **Rotated content:** pictures drawn at an angle other than a quarter turn are placed upright,
   and text printed sideways on a page that is not itself rotated is not turned back.
+- **Technical drawings** made only of lines and outlined lettering (no text, no picture) cannot
+  be redrawn: they come out as scattered fragments of lines and boxes, often over several pages.
 - **Tables without drawn lines** in untagged PDFs become text aligned with tab stops rather
   than Word tables. Numbered lists in untagged PDFs keep their numbers as text.
 - **Hyphenation:** a word split by a hyphen at the end of a line keeps its hyphen once the lines
