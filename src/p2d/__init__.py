@@ -1,4 +1,5 @@
-"""p2d: convert PDF files to editable Word documents (.docx). Pure Python standard library.
+"""p2d: convert PDF files to editable Word documents (.docx). Python standard library only; the
+image codecs have optional compiled speedups (p2d._speedups).
 
     >>> import p2d
     >>> p2d.convert("report.pdf")                 # writes report.docx, returns its Path

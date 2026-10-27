@@ -25,6 +25,7 @@ from .common import (
 from .headers import _PAGE_NO, _split_numbers, fill_headers
 from .roles import INLINE_TAGS, PARA_TAGS, STANDARD
 from .tagged_tables import TablesMixin, _drop_inner_blanks, _join_split_tables
+from .untagged import UntaggedConverter, _repeated_hf
 
 
 class TaggedConverter(TablesMixin, Builder):
@@ -36,13 +37,15 @@ class TaggedConverter(TablesMixin, Builder):
         self.rolemap = pdf.r(st, "RoleMap", {}) or {}
         self.hoisted = []
         self.used_mc = set()   # (page, MCID) pairs the structure tree points to
+        self.tagged_pages = {i for i, pc in enumerate(page_contents) if _has_tags(pc)}
         claimed = set()
         for pc in page_contents:
             claimed |= self._claim_overlays(pc)
         self.vfigs = []
         cell_mcids = self._cell_mcids()
         for i, pc in enumerate(page_contents):
-            claimed |= self._claim_vector_figures(i, pc, cell_mcids, claimed)
+            if i in self.tagged_pages:  # untagged pages are converted from their layout (build_document)
+                claimed |= self._claim_vector_figures(i, pc, cell_mcids, claimed)
         self.mc = collections.defaultdict(list)
         for i, pc in enumerate(page_contents):
             for s in pc.spans:
@@ -197,6 +200,17 @@ class TaggedConverter(TablesMixin, Builder):
                     merged.append(list(g))
             for g in merged:
                 self.emit_items(sorted(g, key=lambda i: i.seq), out, None, "Normal")
+        # pictures a tagged page draws outside any marked content; one repeated on several pages
+        # is a letterhead or footer logo left untagged, not content
+        loose = collections.defaultdict(list)
+        for pg in sorted(self.tagged_pages):
+            for im in self.pc[pg].images:
+                if im.mcid is None and im.art is None and (im.x1 - im.x0) * (im.y1 - im.y0) >= 100:
+                    loose[id(im.stream)].append(im)
+        for ims in loose.values():
+            if len({im.page for im in ims}) < 3:
+                for im in ims:
+                    self.images([im], out, None)
         return out
 
     def _ruled_columns(self, blocks):
@@ -775,6 +789,27 @@ def _reading_order(blocks, side_tables=False):
     return out
 
 
+def _has_tags(pc):
+    return any(s.mcid is not None for s in pc.spans) or any(im.mcid is not None for im in pc.images)
+
+
+def _has_content(pc):
+    return any(s.art is None and s.text.strip() for s in pc.spans) or any(im.art is None for im in pc.images)
+
+
+def _by_page(blocks, extra):
+    """Merge the blocks of untagged pages into the tagged ones (both in page order)."""
+    if not extra:
+        return blocks
+    out, i = [], 0
+    for b in blocks:
+        while i < len(extra) and extra[i].page0 < b.page0:
+            out.append(extra[i])
+            i += 1
+        out.append(b)
+    return out + extra[i:]
+
+
 def build_document(pdf, pcs, pages):
     """Tagged PDF -> Document. pcs: interpreted pages (content.Interpreter)."""
     out = Document()
@@ -784,10 +819,18 @@ def build_document(pdf, pcs, pages):
         sizes = collections.Counter(round(s.size * 2) / 2 for s in body for _ in range(weight(s)))
         fams = collections.Counter(s.font.family for s in body for _ in range(weight(s)))
         out.normal = Fmt(fams.most_common(1)[0][0], sizes.most_common(1)[0][0], False, False, None, False, None)
+    # pages without any tags (scans or other documents merged into a tagged PDF) are invisible to
+    # the structure tree: they are converted from their layout, as an untagged PDF would be --
+    # lines repeated on most of them become header and footer, and the pages are converted before
+    # the tagged converter claims picture overlays on every page
+    plain = sorted(i for i, pc in enumerate(pcs) if not _has_tags(pc) and _has_content(pc))
+    bands = dict(zip(plain, _repeated_hf([pcs[i] for i in plain], [pages[i] for i in plain]))) if plain else {}
     hf = _sections(out, pcs, pages)
+    out.hf_bands = [bands.get(i, (0.0, pg.height)) for i, pg in enumerate(pages)]
+    extra = UntaggedConverter(pdf, out, pcs).convert(only=set(plain)) if plain else []
     conv = TaggedConverter(pdf, out, pcs, pages)
     fill_headers(conv, out, hf, len(pages), _hf_blocks)
-    out.blocks = conv.convert()
+    out.blocks = _by_page(conv.convert(), extra)
     _spacing(out)
     out.tagged = True
     info = pdf.r(pdf.trailer, "Info", {}) or {}  # document information dictionary (§14.3.3)

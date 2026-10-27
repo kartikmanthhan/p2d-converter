@@ -3,9 +3,9 @@
 Convert PDF files into editable Word documents (`.docx`) that keep the original structure:
 headings, paragraphs, lists, tables, images, headers, footers and links.
 
-The converter is written in pure Python using only the standard library. It reads the PDF
-format directly, following the PDF 1.7 specification (ISO 32000-1), and writes the Word file
-itself, so no other packages or external programs are needed.
+The converter needs nothing but Python and its standard library. It reads the PDF format
+directly, following the PDF 1.7 specification (ISO 32000-1), decodes the images itself and writes
+the Word file itself, so no other packages or external programs are needed.
 
 ## Installation
 
@@ -21,6 +21,12 @@ To install from a copy of the source code instead:
 cd p2d-converter
 pip install .
 ```
+
+The image decoders (JPEG 2000, JBIG2 and JPEG) have an optional compiled part that makes them
+many times faster. The packages on PyPI include it ready-built for Windows, macOS and Linux;
+installing from source builds it when a C compiler is available. Without it, everything still
+works in pure Python, only documents with many JPEG 2000 or JBIG2 images convert more slowly.
+`p2d --version` shows which one is in use.
 
 ### Running it
 
@@ -61,7 +67,9 @@ and raise `p2d.PDFError` for files that cannot be converted.
   recognised, tables are reconstructed from their drawn grid lines or, without lines, from
   columns of text that line up, and repeated page content becomes headers and footers.
 
-The right strategy is chosen automatically for every file.
+The right strategy is chosen automatically for every file. A tagged PDF with untagged parts
+(scanned pages or other documents merged into it) gets both: its tagged pages are converted
+from their structure, the rest from their layout, and pictures outside the structure are kept.
 
 ### Text and formatting
 
@@ -106,10 +114,11 @@ The right strategy is chosen automatically for every file.
 
 ### Images and graphics
 
-- JPEG and lossless images, in grey, RGB, CMYK and palette colour
-- Transparency (soft masks, stencil masks and colour-key masks)
-- Black-and-white fax-compressed scans (CCITT Group 3 and Group 4)
-- Layered scans, where text, stamps and signatures sit on separate layers over a background
+- JPEG, JPEG 2000 and lossless images, in grey, RGB, CMYK and palette colour
+- Transparency (soft masks, stencil masks and colour-key masks), also on JPEG pictures
+- Black-and-white scans compressed as fax (CCITT Group 3 and Group 4) or JBIG2
+- Layered scans, where text, stamps and signatures sit on separate layers over a background, and
+  scans stored as a stack of strips, kept together as one picture
 - Cropping, positioning and mirroring as on the page; rotation at any angle, with a picture cut
   to its clip even where the clip runs across a turned picture diagonally
 - Shapes, callouts and text drawn over a picture, kept together with it
@@ -186,12 +195,28 @@ double-click the line between two pages to turn it off.
 - **Encrypted PDFs** cannot be converted; the converter stops with an error message.
 - **Scanned documents** are converted as pictures. There is no text recognition (OCR), so the
   text in a scan is not editable.
-- **JPEG 2000 and JBIG2 images** are left out. JPEG images keep no transparency.
+- **Images:** a few rare image encodings are left out: JBIG2 with Huffman coding or halftone
+  regions, arithmetic-coded or 12-bit JPEG, and JPEG 2000 with progression order changes. Colour
+  profiles are not applied: CMYK pictures are converted to RGB with a simple formula, so strong
+  reds and blues can look a little different, and spot colours (Separation, DeviceN) and Lab
+  colours are approximated. Photos that have to be decoded (CMYK JPEGs, lossy JPEG 2000) are
+  stored again as RGB JPEGs at quality 90; lossless JPEG 2000 images are kept exact, as PNG.
+- **Rotated content:** pictures drawn at an angle other than a quarter turn are placed upright,
+  and text printed sideways on a page that is not itself rotated is not turned back.
+- **Technical drawings** made only of lines and outlined lettering (no text, no picture) cannot
+  be redrawn: they come out as scattered fragments of lines and boxes, often over several pages.
+- **Tables without drawn lines** in untagged PDFs become text aligned with tab stops rather
+  than Word tables. Numbered lists in untagged PDFs keep their numbers as text.
 - **Hyphenation:** a word split by a hyphen at the end of a line keeps its hyphen once the lines
   are joined, because it cannot be told apart from a real hyphenated word.
 - **Fonts:** fonts that are missing on the computer opening the document are replaced by Word,
   which can move line and page breaks. TeX documents use Latin Modern, which falls back to
   Times New Roman, Arial or Courier New when it is not installed.
+- **Page flow:** each PDF page normally starts a new page in Word. After a page filled to its
+  bottom edge the text flows on instead, so that a line Word needs extra room for is not left
+  alone on a page.
+- **Viewing in Word:** if pages appear without gaps and headers or footers seem to be missing,
+  Word's "hide white space" view is on. Double-click the line between two pages to turn it off.
 
 ## License
 
