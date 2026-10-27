@@ -26,8 +26,10 @@ class JPXImage:
     """Decoded image: `planes` are w*h bytes per channel (codestream components, or the JP2
     palette's channels once `apply_palette()` ran), with their bit depths in `depths` (deeper
     components come scaled to 8 bits). `colorspace` is the JP2 enumerated colour
-    space (16 sRGB, 17 grey, 18 sYCC, 12 CMYK) or None; `alpha` the index of an opacity channel."""
-    __slots__ = ("width", "height", "planes", "depths", "colorspace", "palette", "cmap", "alpha", "premultiplied")
+    space (16 sRGB, 17 grey, 18 sYCC, 12 CMYK) or None; `alpha` the index of an opacity channel;
+    `lossy` whether any component uses the irreversible 9/7 wavelet (a photo, not exact pixels)."""
+    __slots__ = ("width", "height", "planes", "depths", "colorspace", "palette", "cmap", "alpha", "premultiplied",
+                 "lossy")
 
     def plane8(self, i):
         """Channel i scaled to 0..255 (planes of fewer bits hold their raw values)."""
@@ -110,7 +112,7 @@ def jpx_decode(data, size=None):
                             img.alpha, img.premultiplied = cn, typ == 2
     if not codestream:
         raise ValueError("no JPEG 2000 codestream")
-    img.width, img.height, img.planes, img.depths = _decode_codestream(codestream, size)
+    img.width, img.height, img.planes, img.depths, img.lossy = _decode_codestream(codestream, size)
     return img
 
 
@@ -222,7 +224,8 @@ def _decode_codestream(cs, size=None):
         if (cw[i], ch[i]) != (w, h):
             plane = _upsample(plane, cw[i], ch[i], w, h, dx, dy, xo, yo)
         out.append(plane)
-    return w, h, out, [min((c[0] & 0x7F) + 1, 8) for c in comps]
+    lossy = any(not c["rev"] for t in [main, *tiles.values()] for c in ([t.cod] if t.cod else []) + list(t.coc.values()))
+    return w, h, out, [min((c[0] & 0x7F) + 1, 8) for c in comps], lossy
 
 
 def _upsample(plane, cw, ch, w, h, dx, dy, xo, yo):

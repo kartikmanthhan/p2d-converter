@@ -196,7 +196,8 @@ double-click the line between two pages to turn it off.
   regions, arithmetic-coded or 12-bit JPEG, and JPEG 2000 with progression order changes. Colour
   profiles are not applied: CMYK pictures are converted to RGB with a simple formula, so strong
   reds and blues can look a little different, and spot colours (Separation, DeviceN) and Lab
-  colours are approximated. CMYK JPEGs are stored again as RGB JPEGs, at quality 90.
+  colours are approximated. Photos that have to be decoded (CMYK JPEGs, lossy JPEG 2000) are
+  stored again as RGB JPEGs at quality 90; lossless JPEG 2000 images are kept exact, as PNG.
 - **Rotated content:** pictures drawn at an angle other than a quarter turn are placed upright,
   and text printed sideways on a page that is not itself rotated is not turned back.
 - **Tables without drawn lines** in untagged PDFs become text aligned with tab stops rather

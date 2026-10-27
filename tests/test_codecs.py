@@ -163,11 +163,20 @@ def test_jpx_lossy_97_with_ict(kernels):
 JPX_IMG = b"/Type /XObject /Subtype /Image /Width 33 /Height 20 /Filter /JPXDecode"
 
 
-def test_jpx_image_takes_the_jp2_colour_space():
+def test_lossy_jpx_becomes_a_jpeg_in_the_jp2_colour_space():
     doc, im = one_image(JPX_IMG, jp2((DATA / "rgb-lossy.j2c").read_bytes(), 16))
+    ext, data = image_data(doc, im)
+    w, h, nc, samples = jpeg.jpeg_decode(data)
+    assert ext == "jpeg" and (w, h, nc) == (W, H, 3)
+    # 4:2:0 chroma loses some of the test picture's pixel-level colour detail
+    assert mean_diff(samples[1::3], plane(1)) < 7
+
+
+def test_lossless_jpx_stays_exact():
+    doc, im = one_image(JPX_IMG + b" /ColorSpace /DeviceGray", (DATA / "gray-lossless.j2c").read_bytes())
     ext, png = image_data(doc, im)
     color_type, _, _, rows = png_info(png)
-    assert ext == "png" and color_type == 2 and max(abs(a - b) for a, b in zip(rows[1::3], plane(1))) <= 2
+    assert ext == "png" and color_type == 0 and rows == plane(1)
 
 
 def test_jpx_under_an_indexed_colour_space_gives_palette_indices():

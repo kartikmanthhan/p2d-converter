@@ -206,7 +206,7 @@ def _is(filters, name):
     return filters == name or isinstance(filters, list) and name in filters
 
 
-JPEG_QUALITY = 90  # for JPEGs re-encoded after their colours were converted
+JPEG_QUALITY = 90  # for photos stored again as JPEG (colour-converted JPEGs, lossy JPEG 2000)
 
 _INLINE_ABBR = {"W": "Width", "H": "Height", "BPC": "BitsPerComponent", "CS": "ColorSpace", "F": "Filter",
                 "DP": "DecodeParms", "D": "Decode", "IM": "ImageMask", "I": "Interpolate"}
@@ -372,8 +372,9 @@ def _image_data(doc, stream, inline, fill):
     if ncomp == 4:
         data, ncomp = _cmyk_to_rgb(data), 3
         row_bytes = w * 3
-    if was_jpeg and bpc == 8:
-        # a photo decoded only to fix its colours goes back into a JPEG: as a PNG it would be several times larger
+    if (was_jpeg or (jpx and jpx.lossy)) and bpc == 8:
+        # photos (a JPEG decoded only to fix its colours, lossy JPEG 2000) are stored as JPEG: as a PNG
+        # they would be several times larger
         return "jpeg", jpeg_encode(w, h, ncomp, data, JPEG_QUALITY)
     color_type = 0 if ncomp == 1 else 2
     return "png", _png(w, h, color_type, bpc, data, row_bytes)
