@@ -21,6 +21,21 @@ def is_tagged(pdf, pcs):
         s.mcid is not None for pc in pcs for s in pc.spans)
 
 
+def _sideways(pc):
+    """Clockwise turn that makes a page read upright when most of its text runs sideways
+    (a landscape form printed across a portrait page), else 0."""
+    chars = {0: 0, 90: 0, 270: 0}
+    for s in pc.spans:
+        n = len(s.text.strip())
+        if n and s.angle in chars:
+            chars[s.angle] += n
+    total = sum(chars.values())
+    side = max((90, 270), key=chars.get)
+    if total < 20 or chars[side] < 0.6 * total:
+        return 0
+    return 270 if side == 90 else 90   # text running up the page reads upright after a clockwise turn
+
+
 def build_document(data: bytes, progress: Optional[Progress] = None) -> Document:
     """PDF bytes -> document model. `progress(done, total)` is called after each page."""
     pdf = PDFDocument(data)
@@ -30,7 +45,13 @@ def build_document(data: bytes, progress: Optional[Progress] = None) -> Document
     interp = Interpreter(pdf)
     pcs = []
     for i, p in enumerate(pages):
-        pcs.append(interp.run_page(p, i))
+        pc = interp.run_page(p, i)
+        turn = _sideways(pc)
+        if turn:   # printed sideways on an upright page: convert it the way it is read
+            p.rotate = (p.rotate + turn) % 360
+            p.width, p.height = p.height, p.width
+            pc = interp.run_page(p, i)
+        pcs.append(pc)
         if progress:
             progress(i + 1, len(pages))
     module = tagged if is_tagged(pdf, pcs) else untagged

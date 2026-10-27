@@ -4,7 +4,10 @@ import re
 
 from ..model import Run
 
-_PAGE_NO = re.compile(r"(?i)page\s*(\d+)\s*(?:of|/)\s*(\d+)|page\s*(\d+)|^\W*(\d+)\W*$")
+# "Page 3 of 10", "Sheet 3 of 10", "Pg. 3", "Seite 3 von 10", "Página 3 de 10", or a bare "3"
+_PAGE_WORD = r"(?:page|sheet|pg\.?|seite|p[aá]gina)"
+_PAGE_NO = re.compile(r"(?i)" + _PAGE_WORD + r"\s*(\d+)\s*(?:of|/|von|de|di)\s*(\d+)|" + _PAGE_WORD
+                      + r"\s*(\d+)|^\W*(\d+)\W*$")
 
 
 def fill_headers(conv, out, hf, npages, hf_blocks):
