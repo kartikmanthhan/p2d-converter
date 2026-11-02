@@ -8,12 +8,17 @@ import itertools
 import re
 
 from ..model import Cell, Document, Fmt, Para, Run, Section, Table, image_data
+from ..page.items import PathItem
 from .common import (
     BULLET_CHARS,
     Builder,
+    _column_margins,
+    _column_order,
+    _columns,
     _inked,
     _lines,
     _merge_tabs,
+    _notes_top,
     _pdf_text,
     _percentile,
     _side_by_side,
@@ -38,6 +43,8 @@ class UntaggedConverter(Builder):
         lists = []   # numbered lists still open: dicts of fmt, text, x, next value, numId
         outlines = {}   # the open outline-numbered list (1.1, 1.2, 2.3.4 ...): numId, counters, level texts
         for pi, pc in enumerate(self.pc):
+            start = len(blocks)
+            cols = self.out.columns.get(pi)
             if only is not None and pi not in only:
                 continue
             claimed = self._claim_overlays(pc)
@@ -57,12 +64,23 @@ class UntaggedConverter(Builder):
             rules = [r for r in (_rule_from_line(self, ln, pi) for ln in lines) if r]
             lines = [ln for ln in lines if not _rule_from_line(self, ln, pi)]
             drawn = _drawn_rules(self, pc, pi, tables, items, hb, ft, page_rules, rects)
-            paras = _paragraphs(lines, imgs, drawn, _column_rights(lines))
-            aligned, paras = _aligned_tables(self, paras, pi)
-            tables += aligned
+            paras = []
+            # a two-column page: the text across the page (a title) and each column on its own
+            for group in (_split_columns(lines, (cols[1] + cols[2]) / 2, _notes_top(self.out, pc, pi)) if cols else [lines]):
+                aligned, group_paras = _aligned_tables(self, _paragraphs(group, imgs, drawn, _column_rights(group)), pi)
+                tables += aligned
+                paras += group_paras
             entries = [(p[0][0].y, "p", p) for p in paras] + [(i.y0, "i", i) for i in imgs] + \
                 [(t.top, "t", t) for t in tables] + [(r.top, "t", r) for r in rules + drawn] + \
                 [(p.vbox[1] if p.vbox else p.top, "t", p) for p in sideways]
+            art = [p for p in pc.paths if p.art is None]
+            if len(art) >= 10 and sum(len(p.segs) for p in art) <= 10000 \
+                    and not any(s.text.strip() for s in pc.spans if s.art is None):
+                objs = art + imgs
+                box = tuple(f(getattr(o, k) for o in objs) for k, f in (("x0", min), ("y0", min), ("x1", max), ("y1", max)))
+                im = imgs[0] if imgs else None
+                fig = self.group(im, im and image_data(self.pdf, im.stream, im.inline, im.fill), (box, _merge_paths(art), [], pi), None)
+                entries = [(box[1], "t", fig)] + [(i.y0, "i", i) for i in imgs[1:]]
             if frames:  # drawn behind the page by a 1pt paragraph that starts the page
                 fp = Para([])
                 fp.frames = frames
@@ -112,6 +130,18 @@ class UntaggedConverter(Builder):
                         p.num = (self._outline_id(outlines, outline, spaced), len(outline[1]) - 1)
                         _list_indent(p, bullet_x)
                     blocks.append(p)
+            if not any(map(_inked, blocks[start:])) and not pc.images and not any(
+                    s.text.strip() and hb <= s.y <= ft for s in pc.spans if s.art is None):
+                del blocks[start:]
+                b = Para([])
+                b.blank, b.page_break, b.page0, b.page1 = True, True, pi, pi
+                blocks.append(b)
+            if cols and len(blocks) > start:
+                last = blocks[start - 1] if start else None
+                blocks[start:] = _column_order(blocks[start:], cols)
+                if last is not None and last.cols != blocks[start].cols:   # columns again after a footnote across the page
+                    blocks[start].page_break = True
+                _column_breaks(blocks[start:], cols, last is not None and last.cols == cols and _side(last, cols) == 1)
         return blocks
 
     def _outline_id(self, state, outline, spaced=False):
@@ -207,7 +237,7 @@ class UntaggedConverter(Builder):
         out.append(p)
 
     def _geometry(self, p, spans, frame, body_x=None):
-        fl, fr = frame or self.out.frame(spans[0].page)
+        fl, fr = frame or self.out.frame(spans[0].page, min(s.ix0 for s in spans), max(s.ix1 for s in spans))
         lines = _lines(spans)
         p.top = min(s.top for s in lines[0])
         p.bottom = max(s.bottom for s in lines[-1])
@@ -233,9 +263,6 @@ class UntaggedConverter(Builder):
         # a tab stop wherever the PDF has text after a wide gap, so columns line up
         p.tabs = _merge_tabs(p.tabs + [r.extra - fl for r in p.runs
                                        if r.kind == "tab" and isinstance(r.extra, (int, float))])
-        # short text after a long gap, ending at (or past) the right margin (a date set flush right): a right
-        # tab at the margin keeps it there whatever font Word substitutes for the PDF's. (A column
-        # value that merely runs up to the margin is longer than its gap and keeps its left tab.)
         tab_xs = [r.extra - fl for r in p.runs if r.kind == "tab" and isinstance(r.extra, (int, float))]
         ink = [s for s in lines[0] if s.text.strip()]
         after = [s for s in ink if s.ix0 >= tab_xs[-1] + fl - 1] if tab_xs else []
@@ -253,9 +280,9 @@ class UntaggedConverter(Builder):
             p.align, p.left, p.first, p.tabs = "center", 0.0, 0.0, []
         elif len(lines) == 1 and abs(rights[0] - fr) < 12 and lefts_ink[0] - fl > width * 0.3:
             p.align, p.left, p.first = "right", 0.0, 0.0
-        elif len(lines) > 2 and all(abs(r - fr) < 4 for r in rights[:-1]):
+        elif len(lines) > 2 and fr - max(rights[:-1]) < 12 and max(rights[:-1]) - min(rights[:-1]) < 5:
             p.align = "both"
-        elif len(lines) == 2 and abs(rights[0] - fr) < 3 and rights[1] < fr - 20:
+        elif len(lines) == 2 and fr - rights[0] < 12 and rights[1] < rights[0] - 20:
             p.align = "both"
         if len(lines) > 1:
             ys = [ln[0].y for ln in lines if ln[0].page == lines[0][0].page]
@@ -320,6 +347,17 @@ def build_document(pdf, pcs, pages):
         out.normal = Fmt(fams.most_common(1)[0][0], sizes.most_common(1)[0][0], False, False, None, False, None)
     hf = _sections(out, pcs, pages, False)
     conv = UntaggedConverter(pdf, out, pcs)
+    bands = getattr(out, "hf_bands", None)
+    out.columns = _columns(out, pcs, lambda i, s: bool(bands) and not bands[i][0] <= s.y <= bands[i][1])
+    side = lambda c: (round(c[0]), round(c[2]), round(c[3]))
+    for key in {side(c) for c in out.columns.values()}:
+        pgs = [i for i, c in out.columns.items() if side(c) == key]
+        l1, l2, fr = (f(out.columns[i][k] for i in pgs) for k, f in ((0, min), (2, min), (3, max)))
+        g = (min(out.columns[i][1] for i in pgs) + l2) / 2
+        r1 = max([out.columns[i][1] for i in pgs] + [s.ix1 for i in pgs for s in pcs[i].spans
+                 if s.art is None and s.text.strip() and s.ix0 < g and s.ix1 < l2 - 1])
+        out.columns.update((i, (l1, r1, l2, fr)) for i in pgs)
+    _column_margins(out)
     fill_headers(conv, out, hf, len(pages), _hf_blocks)
     out.blocks = conv.convert()
     _spacing(out)
@@ -338,17 +376,20 @@ def _vpos(y, height):
 
 def _repeated_hf(pcs, pages):
     """Untagged PDFs: text lines and pictures repeated at the same place on at least half
-    the pages are header (above the page's own content) or footer (below it). Marks them
-    via .art and returns per page (header bottom, footer top)."""
+    the pages are header (above the page's own content) or footer (below it); at the page's
+    top or bottom edge three pages are enough, as a PDF merged from several documents repeats
+    each one's header only on its own pages. Marks them via .art and returns per page (header
+    bottom, footer top)."""
     n = len(pcs)
     need = max(2, (n + 1) // 2)
-    keyed, cnt = [], collections.Counter()
-    for pc, pg in zip(pcs, pages):
+    keyed, cnt, where = [], collections.Counter(), collections.defaultdict(set)
+    for pi, (pc, pg) in enumerate(zip(pcs, pages)):
         items = []
         for ln in _lines(sorted((s for s in pc.spans if s.text.strip() and s.art is None),
                                 key=lambda s: (round(s.y), s.x0))):
-            items.append((("t", re.sub(r"\d+", "#", re.sub(r"\s+", "", "".join(s.text for s in ln))),   # spacing varies
-                           _vpos(ln[0].y, pg.height)), ln))
+            text = re.sub(r"\s+", "", "".join(s.text for s in ln))   # spacing varies
+            text = "#" if _roman(text.lower()) else re.sub(r"\d+", "#", text)
+            items.append((("t", text, _vpos(ln[0].y, pg.height)), ln))
         for im in pc.images:
             # a big picture repeats only as the same picture (a watermark), not as each page of a scan
             same = hash(getattr(im.stream, "raw", None) or id(im)) if _watermark(im, pg.height) else None
@@ -357,15 +398,35 @@ def _repeated_hf(pcs, pages):
         keyed.append(items)
         for k in {k for k, _ in items}:
             cnt[k] += 1
+            where[k].add(pi)
     top = lambda o: o.top if hasattr(o, "text") else o.y0
     bot = lambda o: o.bottom if hasattr(o, "text") else o.y1
     # the same line a point higher on one page can fall into the next 3pt position bucket
     seen = lambda k: sum(cnt[k[:2] + (k[2] + d,) + k[3:]] for d in (-1, 0, 1))
+    slots = {k[2] for k in cnt if k[0] == "t" and seen(k) >= need}
+    places = {(k[1], k[2]) for k in cnt if k[0] == "t" and seen(k) >= need}
+    near = lambda k, H: any((k[1], k[2] + d) in places for d in range(-4, 5)) and (
+        k[1] == "#" or abs(k[2]) * 3 < 0.12 * H)
+    def edge(k, H):
+        """At the page's top or bottom edge on three pages in a row (not a table's repeated column
+        heads further down, nor a footnote cited again on scattered pages)."""
+        if abs(k[2]) * 3 >= 0.1 * H or seen(k) < 3:
+            return False
+        on = set().union(*(where.get(k[:2] + (k[2] + d,) + k[3:], ()) for d in (-1, 0, 1)))
+        return any(p + 1 in on and p + 2 in on for p in on)
+    is_rep = lambda k, H: n > 1 and (seen(k) >= need or edge(k, H) or k[0] == "t" and (
+        (seen(k) >= 2 and any(k[2] + d in slots for d in (-1, 0, 1))) or near(k, H)))
     bands = []
     for pi, items in enumerate(keyed):
         H = pages[pi].height
-        rep = [(k, objs) for k, objs in items if n > 1 and seen(k) >= need]
-        body = [o for k, objs in items if not (n > 1 and seen(k) >= need) for o in objs]
+        # where the PDF itself marks header/footer text (artifacts of a merged-in tagged part), a
+        # picture in that band (the logo of a title block) belongs to it even if it is not repeated
+        marked = [s for s in pcs[pi].spans if str(s.art) in ("Header", "Footer") and s.text.strip()]
+        ah = max((s.bottom for s in marked if str(s.art) == "Header" and s.bottom < H / 2), default=0.0)
+        af = min((s.top for s in marked if str(s.art) == "Footer" and s.top > H / 2), default=H)
+        in_band = lambda objs: all(not (ah < (top(o) + bot(o)) / 2 < af) for o in objs)
+        rep = [(k, objs) for k, objs in items if is_rep(k, H) or in_band(objs)]
+        body = [o for k, objs in items if not (is_rep(k, H) or in_band(objs)) for o in objs]
         btop = min((top(o) for o in body), default=H / 2)
         bbot = max((bot(o) for o in body), default=H / 2)
         hb, ft = 0.0, H
@@ -374,7 +435,9 @@ def _repeated_hf(pcs, pages):
             if k[0] == "i" and _watermark(objs[0], H):   # behind the text: goes with the footer/header
                 objs[0].art = "Header" if (y0 + y1) / 2 < H / 2 else "Footer"
                 continue
-            if y1 <= btop + 1:
+            # a logo beside a title that changes per part (the title starts the body) is header too:
+            # the title within its band is taken along below
+            if y1 <= btop + 1 or (y0 <= btop + 1 and y1 < 0.15 * H):
                 zone, hb = "Header", max(hb, y1)
             elif y0 >= bbot - 1:
                 zone, ft = "Footer", min(ft, y0)
@@ -382,12 +445,23 @@ def _repeated_hf(pcs, pages):
                 continue
             for o in objs:
                 o.art = zone
+        hb = max(hb, ah if ah <= btop + 1 else 0.0)   # the marked text bounds them too
+        ft = min(ft, af if af >= bbot - 1 else H)
         # drawn boxes belonging to the header (e.g. a column-header grid) end the header band
-        boxes = [r for r in pcs[pi].rects if hb and r[1] <= hb + 2 < r[3] <= btop + 1]
+        boxes =[r for r in pcs[pi].rects if hb and r[1] <= hb + 2 < r[3] <= btop + 1]
         hb = max([hb] + [r[3] for r in boxes])
         for s in pcs[pi].spans:  # text inside those boxes is header too
             if s.art is None and hb and s.bottom <= hb + 1:
                 s.art = "Header"
+        # and the frame drawn around a footer (a title block) starts the footer band
+        while ft < H:   # its pieces: each one reaching down into the band widens it
+            up = min([ft] + [r[1] for r in pcs[pi].rects if bbot - 1 <= r[1] < ft - 0.5 and r[3] >= ft - 2])
+            if up == ft:
+                break
+            ft = up
+        for s in pcs[pi].spans:
+            if s.art is None and ft < H and s.top >= ft - 1:
+                s.art = "Footer"
         bands.append((hb, ft))
     return bands
 
@@ -399,23 +473,35 @@ def _watermark(im, height):
 
 def _paragraphs(lines, imgs, drawn, col_right, slack=None, cell=None):
     """Visual lines -> paragraphs (lists of lines): a new paragraph starts at a vertical gap, a
-    bullet, an indent change, a size change, a line that ended short, a bold/plain switch, a line
+    bullet, an indent change (a line right of the paragraph's wrapped lines: 'Note:'), a size change, a line that ended short, a bold/plain switch, a line
     of columns, a run-in label or a drawn rule. col_right(line) -> right edge of the line's column;
     slack: room to spare for 'ended short' (default two ems, as that edge is only estimated).
     cell: (left, right) of a table cell: there a line only runs on into the next when it fills
     most of the cell, since cells often hold short lines of separate items (name, title, e-mail)."""
     paras, cur = [], []
+    stops = collections.Counter(x for x in map(_term_gap, lines) if x is not None)
+    entry = lambda ln: _term_gap(ln) is not None and \
+        sum(stops[_term_gap(ln) + d] for d in (-2, -1, 0, 1, 2)) >= max(4, 0.25 * len(lines))
+    gaps = collections.Counter(round(b[0].y - a[0].y, 0) for a, b in zip(lines, lines[1:])
+                               if 0 < b[0].y - a[0].y < 2 * _text_size(a))
+    tight = min((g for g, k in gaps.items() if k >= 3), default=None)
+    spaced = tight is not None and sum(k for g, k in gaps.items() if g > tight * 1.12) >= 3
     for ln in lines:
         if cur:
             prev = cur[-1]
             gap = ln[0].y - prev[0].y
             pitch = max(s.size for s in prev) * 1.6
-            if gap > pitch or gap < 0 or _bullet(ln) is not None or abs(ln[0].x0 - prev[0].x0) > 40 \
-                    or max(s.size for s in ln) != max(s.size for s in prev) \
+            wrap = spaced and gap <= tight * 1.06
+            blank = lambda x: not any(s.text.strip() for s in x)   # a typed blank line stands alone
+            if blank(ln) or blank(prev) or gap > pitch or gap < 0 or _bullet(ln) is not None or abs(ln[0].x0 - prev[0].x0) > 40 \
+                    or (spaced and gap > tight * 1.12) \
+                    or _text_size(ln) != _text_size(prev) \
                     or (_ends_short(prev, ln, _local_right(cur, ln, imgs, col_right(prev)), slack)
                         and not _mid_sentence(prev, ln)) \
                     or _weight(prev) * _weight(ln) == -1 \
-                    or _tabbed(prev) or _tabbed(ln) or _run_in_label(prev, ln) \
+                    or (_tabbed(prev) and not wrap) or _tabbed(ln) or _run_in_label(prev, ln) or _next_item(cur, ln) \
+                    or (len(cur) > 1 and _ink(ln)[0].ix0 > _ink(prev)[0].ix0 + 10) or _centred_pair(prev, ln) \
+                    or (entry(ln) and not _mid_sentence(prev, ln) and not wrap) or _twin_entry(cur[0], ln) \
                     or any(prev[0].y < r.top < ln[0].y - 0.5 * ln[0].size for r in drawn) \
                     or (cell and max(s.ix1 for s in _ink(prev)) - cell[0] < 0.8 * (cell[1] - cell[0])):
                 paras.append(cur)
@@ -426,8 +512,78 @@ def _paragraphs(lines, imgs, drawn, col_right, slack=None, cell=None):
     return paras
 
 
+def _twin_entry(first, ln):
+    """A line set like the paragraph's first one: a term at the same place and its text resuming
+    at the same x ('ANNEXURE B:  Proforma ...' under 'ANNEXURE A:  Proforma ...'), the next entry
+    however evenly the lines are spaced; a wrapped line has no term gap at that x."""
+    g, h = _term_gap(first), _term_gap(ln)
+    return g is not None and h is not None and abs(g - h) <= 2 and abs(_ink(first)[0].ix0 - _ink(ln)[0].ix0) <= 2
+
+
+def _term_gap(ln):
+    """x where a line's text resumes after a short first term and a gap ('FAS    Free Alongside
+    Ship'), or None. Many lines resuming at one x are entries of a glossary or list."""
+    ink = _ink(ln)
+    for a, b in zip(ink, ink[1:]):
+        if b.ix0 - a.ix1 > 2 * max(a.space_w, 1.0):
+            return round(b.ix0) if a.ix1 - ink[0].ix0 < 90 else None   # a short term ('FAS', 'ANNEXURE')
+    return None
+
+
+def _column_breaks(bl, cols, right_open):
+    """Word fills a column to its foot, the PDF ends it where its page does: a column break before
+    the page's right column, and before its left one when the page before ended in its right one."""
+    side = [_side(b, cols) for b in bl]
+    starts = [k for k, s in enumerate(side) if s == 0 and (k == 0 or side[k - 1] is None)][:1] if right_open else []
+    starts += [k for k, s in enumerate(side) if s == 1 and k and side[k - 1] == 0]
+    for k in starts:
+        b = bl[k]
+        if isinstance(b, Para) and not b.float and not b.group:
+            b.runs.insert(0, Run(kind="colbreak"))
+
+
+def _merge_paths(paths):
+    """Paths drawn one after another in one style -> one path: a page of outlined lettering is
+    thousands of glyphs, and Word slows down with a shape for each."""
+    out = []
+    for p in sorted(paths, key=lambda p: p.seq):
+        q = out[-1] if out else None
+        if q is not None and (q.fill, q.stroke, q.lw) == (p.fill, p.stroke, p.lw):
+            out[-1] = PathItem(segs=q.segs + p.segs, x0=min(q.x0, p.x0), y0=min(q.y0, p.y0), x1=max(q.x1, p.x1),
+                               y1=max(q.y1, p.y1), fill=q.fill, stroke=q.stroke, lw=q.lw, art=q.art, seq=q.seq)
+        else:
+            out.append(p)
+    return out
+
+
+def _side(b, cols):
+    """0 or 1: the column a block of a two-column page sits in; None: across both, or unplaced."""
+    g = (cols[1] + cols[2]) / 2
+    return None if not b.cols or b.x0 is None else 0 if b.x1 <= g + 2 else 1 if b.x0 >= g - 2 else None
+
+
+def _split_columns(lines, g, notes=1e9):
+    """Lines of a two-column page -> [lines across the gutter g, left column's, right column's]:
+    a line with text on both sides of g, none of it crossing, is one line of each column. The
+    footnotes (below `notes`) run across the page."""
+    groups = [[], [], []]
+    for ln in lines:
+        if ln[0].y > notes or any(s.ix0 < g < s.ix1 for s in _ink(ln)):
+            groups[0].append(ln)
+            continue
+        for k, part in ((1, [s for s in ln if (s.x0 + s.x1) / 2 < g]), (2, [s for s in ln if (s.x0 + s.x1) / 2 >= g])):
+            if any(s.text.strip() for s in part):
+                groups[k].append(part)
+    return [grp for grp in groups if grp]
+
+
 def _ink(ln):
     return [s for s in ln if s.text.strip()] or ln
+
+
+def _text_size(ln):
+    """Size of most of a line's text: a larger list label ('22.') or space does not change it."""
+    return max(_ink(ln), key=lambda s: len(s.text.strip())).size
 
 
 def _column_rights(lines):
@@ -504,9 +660,20 @@ def _tabbed(ln):
 
 def _mid_sentence(prev, ln):
     """The previous line stops without closing punctuation and the next goes on in lowercase:
-    one sentence, however unevenly its lines were broken."""
+    one sentence, however unevenly its lines were broken; so is a word broken at its hyphen. A
+    labelled line ('c) ...') after a line that ended short is the next list item, even after a
+    comma or an unfinished '... as follows -'."""
     a, b = "".join(s.text for s in prev).rstrip(), "".join(s.text for s in ln).lstrip()
-    return bool(a) and b[:1].islower() and a[-1] not in ".:;!?"
+    if re.search(r"\w-$", a) and not _labelled(ln):
+        return True   # a word broken at its hyphen ('Class-' / 'I Local Supplier')
+    return bool(a) and b[:1].islower() and a[-1] not in ".:;!?" and not _labelled(ln)
+
+
+def _centred_pair(prev, ln):
+    """Two lines of different widths centred on one axis (a title page's 'Government of India' /
+    'Ministry of Finance'): set line by line, so each stays a line of its own when Word reflows."""
+    (a0, a1), (b0, b1) = ((_ink(x)[0].ix0, max(s.ix1 for s in _ink(x))) for x in (prev, ln))
+    return abs(a0 - b0) > 4 and abs((a0 + a1) - (b0 + b1)) < 6
 
 
 def _run_in_label(prev, ln):
@@ -514,6 +681,30 @@ def _run_in_label(prev, ln):
     such as 'Tech Stack: Python, ...' or 'Note: ...'."""
     first, last = _ink(ln)[0], _ink(prev)[-1]
     return first.font.bold and not last.font.bold and first.text.rstrip().endswith(":") and len(first.text.strip()) <= 40
+
+
+def _next_item(cur, ln):
+    """The line opens with a list label ('ii)', 'd)', '4.') left of the line before, which is a
+    wrapped line of the paragraph (the label is no further right than its first line) or a
+    one-line item itself: the next item of a list. (The second line of a paragraph with an
+    indented first line is left of it too, but follows no label.)"""
+    x = _ink(ln)[0].ix0
+    if not _labelled(ln):
+        return False
+    if "".join(s.text for s in cur[-1]).rstrip().endswith(":"):
+        return True   # '... as per the following procedure:' / 'i) In case ...'
+    x0 = _ink(cur[0])[0].ix0
+    if _labelled(cur[0]) and abs(x - x0) < 2 and (len(cur) == 1 or _ink(cur[1])[0].ix0 > x0 + 4):
+        return True   # under the label of a one-line item or of an item whose text hangs: the next item
+    if x >= _ink(cur[-1])[0].ix0 - 4:
+        return False
+    return x < x0 + 4 if len(cur) > 1 else _labelled(cur[0])
+
+
+def _labelled(ln):
+    """The line opens with a list label such as 'ii)', 'd)', '4.', '2A.' or '[b]'."""
+    words = _ink(ln)[0].text.split()
+    return bool(words) and bool(_LABEL.match(words[0]) or re.match(r"\d+[A-Z]\.$", words[0])) and words[0][-1] in ".)]"
 
 
 def _weight(ln):
@@ -850,7 +1041,7 @@ def _borderless(conv, run, page, min_cols=2):
         return None   # most lines must fill min_cols or more of the columns
     fl, fr = conv.out.frame(page)
     pad = 2.0
-    right = max(max(s.ix1 for s in _ink(ln)) for ln in lines) + pad
+    right = max(max(s.ix1 for s in _ink(ln)) for ln in lines) + pad + 3
     bounds = [c - pad for c in cols] + [max(right, cols[-1] + 20)]
     grid = []   # rows of per-column span lists; wrapped lines add to the row above
     for ln, cont in run:
@@ -1140,7 +1331,7 @@ def _cell_fill(fills, x0, y0, x1, y1):
 
 
 class _PageHF:
-    __slots__ = ("h", "f", "hi", "fi", "hsig", "fsig", "shown", "total", "hr", "fr")
+    __slots__ = ("h", "f", "hi", "fi", "hsig", "fsig", "shown", "total", "hr", "fr", "roman")
 
 
 def _sections(out, pcs, pages, tagged):
@@ -1182,28 +1373,43 @@ def _sections(out, pcs, pages, tagged):
 
     for x in info:
         txt = re.sub(r"(?<=\d)\s+(?=\d)", "", " ".join(s.text for s in sorted(x.f + x.h, key=lambda s: (round(s.y), s.x0))))
-        x.shown = x.total = None
+        x.shown = x.total = x.roman = None
+        foot = " ".join(s.text for s in x.f).strip()
+        if _roman(foot.lower()):   # front matter numbered 'xiv': a PAGE field in roman numerals
+            x.shown, x.roman = _roman(foot.lower()), foot
         for part in (txt, " ".join(s.text for s in x.f).strip()):
-            m = _PAGE_NO.search(part.strip())
+            m = None if x.roman else _PAGE_NO.search(part.strip())
             if m:
                 g = m.groups()
                 x.shown = int(g[0] or g[2] or g[3])
                 x.total = int(g[1]) if g[1] else None
                 break
 
+    sig = [x.hsig for x in info]
+    alt = sum(1 for i in range(2, n) if sig[i] and sig[i - 1] and sig[i] == sig[i - 2] != sig[i - 1]) >= max(4, 0.2 * n)
+    out.even_odd = out.even_odd or alt
+    even = lambda i: (info[i].shown if info[i].shown is not None else i + 1) % 2 == 0
     # boundaries
     starts = {0}
     last_num = None   # (page, shown) of the last numbered page in the current section
+    last_sig = {}     # side (even page or not) -> header of the last page there that has one
     for i in range(1, n):
         a, b = pages[i - 1], pages[i]
+        if sig[i - 1]:
+            last_sig[even(i - 1)] = sig[i - 1]
+        before = last_sig.get(even(i)) if alt else sig[i - 1]
         if (round(a.width), round(a.height)) != (round(b.width), round(b.height)):
             starts.add(i)
-        elif info[i].hsig and info[i - 1].hsig and info[i].hsig != info[i - 1].hsig:
+        elif sig[i] and before and sig[i] != before:
             starts.add(i)
+        elif sig[i] and i >= 2 and not sig[i - 1] and not sig[i - 2]:
+            starts.add(i)   # headers begin after pages without any (a book's title pages, foreword)
         if info[i].shown is not None:
             if last_num and info[i].shown != last_num[1] + (i - last_num[0]):
                 # numbering restarted; unnumbered pages just before belong to the new part
                 starts.add(max(last_num[0] + 1, i - (info[i].shown - 1)))
+            elif not last_num and i - (info[i].shown - 1) > max(st for st in starts if st <= i):
+                starts.add(i - (info[i].shown - 1))
             last_num = (i, info[i].shown)
         if i in starts and info[i].shown is None:
             last_num = None
@@ -1218,7 +1424,9 @@ def _sections(out, pcs, pages, tagged):
         pg = pages[st]
         sec = Section(st, en, pg.width, pg.height)
         body = [s for i in range(st, en + 1) for s in pcs[i].spans if s.art is None and s.text.strip()]
-        if len(body) > 20:
+        if all(pcs[i].drawing for i in range(st, en + 1)):
+            sec.margins = (0.0,) * 4   # the drawing fills its sheet
+        elif len(body) > 20:
             ml = _percentile([s.x0 for s in body], 0.03)
             mr = sec.w - _text_right(body, sec.w)
             mt = _percentile([s.top for s in body], 0.01)
@@ -1240,10 +1448,18 @@ def _sections(out, pcs, pages, tagged):
         elif out.sections:
             sec.margins = out.sections[-1].margins
         rng = range(st, en + 1)
-        common = collections.Counter((info[i].hsig, info[i].fsig) for i in rng).most_common(1)[0][0]
-        dflt = next(i for i in rng if (info[i].hsig, info[i].fsig) == common)
-        first = st if en > st and (info[st].hsig, info[st].fsig) != common else None
-        hf.append((dflt, first))
+
+        def commonest(pgs):   # the page showing the header/footer most of the pages that have one show
+            pgs = [i for i in pgs if info[i].hsig] or [i for i in pgs if info[i].fsig] or pgs
+            common = collections.Counter((info[i].hsig, info[i].fsig) for i in pgs).most_common(1)[0][0]
+            return next(i for i in pgs if (info[i].hsig, info[i].fsig) == common)
+        odd_pgs = [i for i in rng if not (alt and even(i))]
+        even_pgs = [i for i in rng if alt and even(i)]
+        dflt = commonest(odd_pgs or list(rng))
+        even_p = commonest(even_pgs) if even_pgs else None
+        own = even_p if even_p is not None and even(st) else dflt
+        first = st if en > st and (info[st].hsig, info[st].fsig) != (info[own].hsig, info[own].fsig) else None
+        hf.append((dflt, first, even_p))
         hs = [s.top for s in info[dflt].h] + [im.y0 for im in info[dflt].hi if not _watermark(im, sec.h)]
         fs = [s.bottom for s in info[dflt].f] + [im.y1 for im in info[dflt].fi if not _watermark(im, sec.h)]
         sec.header_dist = max(10.0, min(hs)) if hs else min(36.0, sec.margins[0])
@@ -1253,6 +1469,8 @@ def _sections(out, pcs, pages, tagged):
             start_no = info[numbered].shown - (numbered - st)
             if start_no != prev_last_shown + 1 and start_no >= 0:
                 sec.pg_start = start_no
+            if info[numbered].roman:
+                sec.pg_fmt = "upperRoman" if info[numbered].roman.isupper() else "lowerRoman"
             prev_last_shown = start_no + (en - st)
         else:
             prev_last_shown += en - st + 1
@@ -1309,6 +1527,10 @@ def _hf_blocks(conv, x, z, page, npages, sec_len):
         p = conv.para_from_spans(ln)
         if not p:
             continue
+        if x.roman:   # the numeral as its value: becomes the PAGE field, shown in roman (Section.pg_fmt)
+            for r in p.runs:
+                if r.kind == "t" and r.text.strip() == x.roman:
+                    r.text = r.text.replace(x.roman, str(x.shown))
         if x.shown is not None:
             _split_numbers(p, x.shown, x.total, total_kind)
         blocks.append(p)

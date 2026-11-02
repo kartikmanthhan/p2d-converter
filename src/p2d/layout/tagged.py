@@ -3,6 +3,7 @@ is (H1, P, Table/TR/TD, L/LI, Figure ...) and MCIDs tie it to the glyphs the con
 interpreter positioned. Used only for tagged PDFs; untagged ones go to untagged.py."""
 import bisect
 import collections
+import itertools
 import re
 import unicodedata
 
@@ -11,6 +12,9 @@ from ..pdf import Ref
 from .common import (
     BULLET_CHARS,
     Builder,
+    _column_margins,
+    _column_order,
+    _columns,
     _inked,
     _lines,
     _lstrip_runs,
@@ -36,13 +40,14 @@ class TaggedConverter(TablesMixin, Builder):
         self.root = st
         self.rolemap = pdf.r(st, "RoleMap", {}) or {}
         self.hoisted = []
+        self.notes = []   # footnotes found inside a paragraph's text: (element, page), written after it
         self.used_mc = set()   # (page, MCID) pairs the structure tree points to
         self.tagged_pages = {i for i, pc in enumerate(page_contents) if _has_tags(pc)}
         claimed = set()
         for pc in page_contents:
             claimed |= self._claim_overlays(pc)
         self.vfigs = []
-        cell_mcids = self._cell_mcids()
+        cell_mcids = self.cell_mcids = self._cell_mcids()
         for i, pc in enumerate(page_contents):
             if i in self.tagged_pages:  # untagged pages are converted from their layout (build_document)
                 claimed |= self._claim_vector_figures(i, pc, cell_mcids, claimed)
@@ -56,7 +61,21 @@ class TaggedConverter(TablesMixin, Builder):
                     self.mc[(i, im.mcid)].append(im)
 
     def _geometry(self, p, spans, frame, body_x=None):
-        fl, fr = frame or self.out.frame(spans[0].page)
+        cols = self.out.columns.get(spans[0].page) if frame is None else None
+        runs_on = False
+        if cols:   # running on into the next column or page: placed and indented by its first part
+            g = (cols[1] + cols[2]) / 2
+
+            def col(ln):
+                ink = [s for s in ln if s.text.strip()] or ln
+                return ln[0].page, (0 if max(s.ix1 for s in ink) <= g + 2 else 1 if min(s.ix0 for s in ink) >= g - 2 else None)
+            lines = _lines(spans)
+            first = col(lines[0])
+            if first[1] is not None:
+                part = [s for ln in itertools.takewhile(lambda ln: col(ln) == first, lines) for s in ln]
+                runs_on, spans = len(part) < len(spans), part
+        ink = [s for s in spans if s.text.strip()] or spans
+        fl, fr = frame or self.out.frame(spans[0].page, min(s.ix0 for s in ink), max(s.ix1 for s in ink))
         lines = _lines(spans)
         p.top = min(s.top for s in lines[0])
         p.bottom = max(s.bottom for s in lines[-1])
@@ -87,10 +106,19 @@ class TaggedConverter(TablesMixin, Builder):
             p.align, p.left, p.first, p.tabs = "center", 0.0, 0.0, []
         elif len(lines) == 1 and abs(rights[0] - fr) < 12 and lefts_ink[0] - fl > width * 0.3:
             p.align, p.left, p.first = "right", 0.0, 0.0
-        elif len(lines) > 2 and all(abs(r - fr) < 4 for r in rights[:-1]):
+        elif len(lines) > 2 and all(abs(r - fr) < 4 for r in (rights if runs_on else rights[:-1])):
             p.align = "both"
         elif len(lines) == 2 and abs(rights[0] - fr) < 3 and rights[1] < fr - 20:
             p.align = "both"
+        if p.align == "both":   # justified: a wide gap inside a line is a stretched space, only the label's tab is real
+            prev = None
+            for r, nxt in zip(p.runs, p.runs[1:] + [None]):
+                if r.kind == "tab" and isinstance(r.extra, (int, float)) and abs(r.extra - fl - p.left) > 3:
+                    spaced = (prev and prev.text[-1:].isspace()) or (nxt and nxt.kind == "t" and nxt.text[:1].isspace())
+                    r.kind, r.text, r.fmt, r.extra = "t", "" if spaced else " ", prev.fmt if prev else None, None
+                if r.kind == "t":
+                    prev = r
+            p.tabs = [t for t in p.tabs if abs(t - p.left) <= 3]
         if len(lines) > 1:
             ys = [ln[0].y for ln in lines if ln[0].page == lines[0][0].page]
             gaps = sorted(b - a for a, b in zip(ys, ys[1:]) if b > a)
@@ -152,6 +180,8 @@ class TaggedConverter(TablesMixin, Builder):
                     self.used_mc.add((pp, kr.get("MCID")))
                 elif t == "OBJR":
                     continue
+                elif "S" in kr and self.role(kr) in ("Note", "FENote"):
+                    self.notes.append((kr, page))   # a footnote tagged inside its reference mark
                 elif "S" in kr:
                     sub = self.content(kr, page)
                     at = kr.get("ActualText")
@@ -178,7 +208,7 @@ class TaggedConverter(TablesMixin, Builder):
         blocks += self._orphans()
         blocks = self._ruled_columns(blocks)
         vf = [self.group(None, None, v, None) for v in self.vfigs]
-        return _drop_inner_blanks(_join_split_tables(_reading_order(blocks + vf + self._rules(blocks), side_tables=True)))
+        return _drop_inner_blanks(_join_split_tables(_reading_order(blocks + vf + self._rules(blocks), side_tables=True, columns=self.out.columns)))
 
     def _orphans(self):
         """Marked content no structure element points to (broken tags, e.g. in a PDF put together
@@ -315,6 +345,12 @@ class TaggedConverter(TablesMixin, Builder):
 
     # -- block-level walk
     def block(self, el, out, page, frame, depth):
+        self._block(el, out, page, frame, depth)
+        while self.notes:
+            note, pg = self.notes.pop(0)
+            self._block(note, out, pg, frame, depth)
+
+    def _block(self, el, out, page, frame, depth):
         tag = self.role(el)
         page = self.pg(el, page)
         if tag in PARA_TAGS:
@@ -391,6 +427,8 @@ class TaggedConverter(TablesMixin, Builder):
         tables = [b for b in blocks if isinstance(b, Table)]
         out = []
         for pi, pc in enumerate(self.pc):
+            if pi not in self.tagged_pages:   # untagged pages draw their own (UntaggedConverter)
+                continue
             fl, fr = self.out.frame(pi)
             seen = []
             for p in pc.paths:
@@ -600,7 +638,7 @@ class TaggedConverter(TablesMixin, Builder):
                 first.num = (num_id, min(depth, 8))
                 lx = label[0].x0 if label else None
                 if lx is not None:
-                    fl = (frame or self.out.frame(label[0].page))[0]
+                    fl = first.fl if first.fl is not None else (frame or self.out.frame(label[0].page))[0]
                     body_x = first.left + fl + (first.first if first.first > 0 else 0)
                     # hanging indent: wrapped lines at body_x, bullet at lx
                     cont_left = first.left + fl
@@ -624,7 +662,7 @@ class TaggedConverter(TablesMixin, Builder):
         if lruns and lruns[-1].kind == "t":
             lruns[-1].text = lruns[-1].text.rstrip()
         para.runs = _lstrip_runs(para.runs)
-        fl = (frame or self.out.frame(label[0].page))[0]
+        fl = para.fl if para.fl is not None else (frame or self.out.frame(label[0].page))[0]
         body_x = para.left + fl + max(para.first, 0.0)
         lx = label[0].x0
         cont = para.left + fl
@@ -752,7 +790,7 @@ def _side_tables(bl):
     return out
 
 
-def _reading_order(blocks, side_tables=False):
+def _reading_order(blocks, side_tables=False, columns=None):
     """Tree order is mostly right, but Word sometimes hangs a nested list item before
     the sibling heading that precedes it. Single-column pages are re-sorted top to
     bottom; pages with side-by-side content keep tree order. Images sitting beside
@@ -767,6 +805,9 @@ def _reading_order(blocks, side_tables=False):
         solid = [b for b in bl if (isinstance(b, Table) or b.float or b.group or any(r.kind == "img" for r in b.runs))
                  and b.page1 == b.page0]
         bl = [b for b in bl if _inked(b) or not any(o.top - 2 <= b.top and b.bottom <= o.bottom + 2 for o in solid)]
+        if columns and pg in columns:
+            out += _column_order(bl, columns[pg])
+            continue
         inked = [b for b in bl if _inked(b)]
         for b in inked:
             if isinstance(b, Para) and b.runs and all(r.kind == "img" for r in b.runs):
@@ -786,6 +827,33 @@ def _reading_order(blocks, side_tables=False):
             i = next((k for k, b in enumerate(bl) if (b.bottom if b.page1 == b.page0 else 1e9) > f.top), len(bl))
             bl.insert(i, f)
         out += bl
+    return out
+
+
+def _tree_pages(pdf, pages):
+    """Indexes of the pages the structure tree points into, or None for a tree too large to walk.
+    A PDF put together from several documents can keep the marked content of the later ones with
+    no tag pointing to it: those pages are read from their layout, like untagged ones (their
+    marked content alone knows nothing of table cells, headers or footers)."""
+    idx = {p.num: i for i, p in enumerate(pages)}
+    out, stack, steps = set(), [(pdf.r(pdf.r(pdf.catalog, "StructTreeRoot"), "K"), None)], 0
+    while stack:
+        steps += 1
+        if steps > 2000000:   # bound a malformed tree that loops
+            return None
+        k, pg = stack.pop()
+        k = pdf.resolve(k)
+        if isinstance(k, list):
+            stack += [(x, pg) for x in k]
+        elif isinstance(k, dict):
+            p = k.get("Pg")
+            pg = idx.get(p.num, pg) if isinstance(p, Ref) else pg
+            if k.get("Type") == "MCR":
+                out.add(pg)
+            elif "S" in k:
+                stack.append((k.get("K"), pg))
+        elif isinstance(k, int):
+            out.add(pg)
     return out
 
 
@@ -813,6 +881,11 @@ def _by_page(blocks, extra):
 def build_document(pdf, pcs, pages):
     """Tagged PDF -> Document. pcs: interpreted pages (content.Interpreter)."""
     out = Document()
+    tree = _tree_pages(pdf, pages)
+    for i, pc in enumerate(pcs):
+        if tree is not None and i not in tree:
+            for o in pc.spans + pc.images:
+                o.mcid = None
     body = [s for pc in pcs for s in pc.spans if s.art is None and s.text.strip()]
     if body:
         weight = lambda sp: max(1, len(sp.text) // 8)
@@ -829,6 +902,8 @@ def build_document(pdf, pcs, pages):
     out.hf_bands = [bands.get(i, (0.0, pg.height)) for i, pg in enumerate(pages)]
     extra = UntaggedConverter(pdf, out, pcs).convert(only=set(plain)) if plain else []
     conv = TaggedConverter(pdf, out, pcs, pages)
+    out.columns = _columns(out, pcs, lambda i, s: (i, s.mcid) in conv.cell_mcids)
+    _column_margins(out)
     fill_headers(conv, out, hf, len(pages), _hf_blocks)
     out.blocks = _by_page(conv.convert(), extra)
     _spacing(out)
@@ -907,7 +982,9 @@ def _sections(out, pcs, pages):
         pg = pages[st]
         sec = Section(st, en, pg.width, pg.height)
         body = [s for i in range(st, en + 1) for s in pcs[i].spans if s.art is None and s.text.strip()]
-        if len(body) > 20:
+        if all(pcs[i].drawing for i in range(st, en + 1)):
+            sec.margins = (0.0,) * 4   # the drawing fills its sheet
+        elif len(body) > 20:
             ml = _percentile([s.x0 for s in body], 0.03)
             mr = sec.w - _text_right(body, sec.w)
             mt = _percentile([s.top for s in body], 0.01)

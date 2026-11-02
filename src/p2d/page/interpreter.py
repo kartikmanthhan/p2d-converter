@@ -85,6 +85,7 @@ class Interpreter:
                 270: (0.0, 1.0, -1.0, 0.0, y1, -x0)}.get(page.rotate)
         self.box = (0.0, 0.0, page.width, page.height) if base else page.box
         base = base or IDENT
+        self.marks = self._highlights(page, base)
         self._run(page.contents(), page.resources, base, out, [], depth=0)
         # text placed wholly off the page is invisible (some generators leave the previous page's
         # content there) and would turn into stray paragraphs -- unless it carries on a line that
@@ -129,6 +130,30 @@ class Interpreter:
     def _next(self):
         self.seq += 1
         return self.seq
+
+    def _highlights(self, page, base):
+        """Highlight and underline annotations: (x0, y0, x1, y1, kind, hex colour) per marked line,
+        in page points; kind 0 shades the text, 1 underlines it."""
+        marks = []
+        for a in self.doc.r(page.dict, "Annots", []) or []:
+            a = self.doc.resolve(a)
+            sub = self.doc.r(a, "Subtype") if isinstance(a, dict) else None
+            if sub not in ("Highlight", "Underline"):
+                continue
+            kind = sub == "Underline"
+            c = [float(self.doc.resolve(v) or 0) for v in self.doc.r(a, "C", []) or []]
+            q = [float(self.doc.resolve(v) or 0) for v in self.doc.r(a, "QuadPoints", []) or self.doc.r(a, "Rect", []) or []]
+            if len(c) != 3:
+                continue
+            if len(q) == 4:   # no QuadPoints: the Rect's corners
+                quads = [[(q[0], q[1]), (q[2], q[3])]]
+            else:
+                quads = [[(q[i + k], q[i + k + 1]) for k in range(0, 8, 2)] for i in range(0, len(q) - 7, 8)]
+            for pts in quads:
+                pts = [self._page_pt(*apply(base, x, y)) for x, y in pts]
+                xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+                marks.append((min(xs), min(ys), max(xs), max(ys), kind, "%02X%02X%02X" % tuple(round(255 * v) for v in c)))
+        return marks
 
     def _page_pt(self, x, y):
         return x - self.box[0], self.box[3] - y
@@ -177,6 +202,16 @@ class Interpreter:
             m = mul(tm, gs.ctm)
             upright = abs(m[1]) < 1e-6 and abs(m[2]) < 1e-6 and m[0] > 0 and m[3] > 0
             glyphs = not upright
+            mark = None   # (shade, underline colour) of the current span: a span ends where a mark does
+            marks = self.marks if upright else ()
+
+            def mark_at(a):
+                x, y = self._page_pt(*apply(mul(tm, gs.ctm), a, 0))
+                m = [None, None]
+                for x0, y0, x1, y1, k, c in marks:
+                    if x0 <= x <= x1 and y0 <= y - 2 <= y1:
+                        m[k] = c
+                return tuple(m) if any(m) else None
 
             def emit():
                 s = "".join(text)
@@ -210,7 +245,7 @@ class Interpreter:
                 out.spans.append(Span(text=s, x0=px0, x1=px1, y=py, size=round(vscale, 2), font=f,
                                       color=gs.fill, mcid=mcid, art=art, page=self.page_index,
                                       space_w=space_w * (vscale / fs if fs else 1), seq=self._next(),
-                                      angle=angle, box=box, base=base))
+                                      angle=angle, box=box, base=base, mark=mark))
 
             for it in items:
                 if isinstance(it, (int, float)):
@@ -229,8 +264,15 @@ class Interpreter:
                 if not isinstance(it, bytes):
                     continue
                 for u, w0, is_sp in f.decode(it):
+                    step = (w0 * fs + gs.tc + (gs.tw if is_sp else 0)) * th
+                    if marks and mark_at(adv + step / 2) != mark:
+                        if text:
+                            emit()
+                            tm = mul((1, 0, 0, 1, adv, 0), tm)
+                            text, adv = [], 0.0
+                        mark = mark_at(adv + step / 2)
                     glyphs = True
-                    adv += (w0 * fs + gs.tc + (gs.tw if is_sp else 0)) * th
+                    adv += step
                     if u:
                         text.append(u)
             emit()

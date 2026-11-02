@@ -3,12 +3,15 @@ layout converter, write the Word file."""
 import io
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable, Optional, Union
 
 from .docx import DocxWriter
 from .layout import tagged, untagged
 from .model import Document
+from .model.drawing import is_drawing, page_svg
 from .page import Interpreter
+from .page.items import ImagePlacement, PageContent
 from .pdf import PDFDocument, PDFError
 
 PathLike = Union[str, "os.PathLike[str]"]
@@ -16,9 +19,26 @@ Progress = Callable[[int, int], None]
 
 
 def is_tagged(pdf, pcs):
-    """Tagged = has a structure tree and the page content carries marked-content IDs."""
-    return pdf.r(pdf.catalog, "StructTreeRoot") is not None and any(
-        s.mcid is not None for pc in pcs for s in pc.spans)
+    """Tagged = has a structure tree that tags text, and the page content carries marked-content
+    IDs. A tree of only grouping elements and Figures (macOS re-saves wrap each page in one
+    Figure) says nothing about paragraphs or tables: the page layout is read instead."""
+    root = pdf.r(pdf.catalog, "StructTreeRoot")
+    if root is None or not any(s.mcid is not None for pc in pcs for s in pc.spans):
+        return False
+    rolemap = pdf.r(root, "RoleMap") or {}
+    plain = {"Document", "Part", "Art", "Article", "Sect", "Div", "Figure"}
+    stack, steps = [root.get("K")], 0
+    while stack and steps < 100000:   # bound a malformed tree that loops
+        steps += 1
+        k = pdf.resolve(stack.pop())
+        if isinstance(k, list):
+            stack.extend(k)
+        elif hasattr(k, "get") and k.get("S") is not None:
+            s = k.get("S")
+            if pdf.resolve(rolemap.get(s, s)) not in plain:
+                return True
+            stack.append(k.get("K"))
+    return steps >= 100000
 
 
 def _sideways(pc):
@@ -36,6 +56,20 @@ def _sideways(pc):
     return 270 if side == 90 else 90   # text running up the page reads upright after a clockwise turn
 
 
+def _as_picture(pdf, pc, page, i):
+    """An engineering drawing -> a page holding just its SVG picture, shrunk to Word's largest
+    page (22 in) when it is bigger (A1, A0 sheets)."""
+    k = min(1.0, 1584 / max(page.width, page.height))
+    svg = page_svg(pdf, pc, k)
+    page.width, page.height = page.width * k, page.height * k
+    out = PageContent(page)
+    out.drawing = True
+    stream = SimpleNamespace(dict={}, _image={(False, None): ("svg", svg)})   # image_data() returns the SVG
+    out.images.append(ImagePlacement(x0=0, y0=0, x1=page.width, y1=page.height, stream=stream, inline=False,
+                                     mcid=None, art=None, page=i, clip=None, seq=0))
+    return out
+
+
 def build_document(data: bytes, progress: Optional[Progress] = None) -> Document:
     """PDF bytes -> document model. `progress(done, total)` is called after each page."""
     pdf = PDFDocument(data)
@@ -51,6 +85,8 @@ def build_document(data: bytes, progress: Optional[Progress] = None) -> Document
             p.rotate = (p.rotate + turn) % 360
             p.width, p.height = p.height, p.width
             pc = interp.run_page(p, i)
+        if is_drawing(pc):   # nothing to rebuild as text: the page stays as drawn
+            pc = _as_picture(pdf, pc, p, i)
         pcs.append(pc)
         if progress:
             progress(i + 1, len(pages))

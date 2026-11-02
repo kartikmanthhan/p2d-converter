@@ -3,9 +3,9 @@
 
 class Span:
     __slots__ = ("text", "x0", "x1", "y", "size", "font", "color", "mcid", "art", "page", "underline", "space_w", "seq",
-                 "angle", "box", "base")
+                 "angle", "box", "base", "mark")
 
-    def __init__(self, *, text, x0, x1, y, size, font, color, mcid, art, page, space_w, seq, angle=0, box=None, base=None):
+    def __init__(self, *, text, x0, x1, y, size, font, color, mcid, art, page, space_w, seq, angle=0, box=None, base=None, mark=None):
         self.text, self.x0, self.x1, self.y, self.size, self.font = text, x0, x1, y, size, font
         self.color, self.mcid, self.art, self.page, self.space_w, self.seq = color, mcid, art, page, space_w, seq
         self.underline = False
@@ -13,6 +13,7 @@ class Span:
         # (x0, y0, x1, y1) on the page, as x0/x1/y only describe a horizontal line
         self.angle, self.box = angle, box
         self.base = base   # turned text: its baseline (x0, y0, x1, y1) on the page
+        self.mark = mark   # (shade, underline) colours of annotations over it (hex or None)
 
     @property
     def ix0(self):  # ink extent: leading/trailing spaces excluded
@@ -70,3 +71,4 @@ class PageContent:
         self.rects = []   # (x0, y0, x1, y1, color, filled)
         self.paths = []   # PathItem, for re-drawing shapes over pictures
         self.links = []   # (x0, y0, x1, y1, uri) from /Link annotations (§12.5.6.5)
+        self.drawing = False   # an engineering drawing kept as one picture (model.drawing)

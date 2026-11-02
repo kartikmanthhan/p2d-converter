@@ -321,3 +321,287 @@ def test_row_split_by_a_page_break_inside_one_table_is_one_row():
     texts = [[c.blocks[-1].text() if c.blocks else "" for c in r] for r in t.rows]
     assert len(t.rows) == 5 and "screen (Quad View" in t.rows[1][2].blocks[-1].text()
     assert texts[2][1] == "Make" and texts[4][1] == "EFFICIENCY"
+
+
+def test_two_column_page_becomes_a_two_column_section():
+    # a title across the page, then two columns of text tagged row by row (left, right, left, ...)
+    content, kids, objs = b"", [], {}
+    items = [(230, 780, b"Chapter One Title")] + [
+        (x, 740 - 24 * i, b"%s column line %02d with words" % (side, i)) for i in range(12)
+        for x, side in ((72, b"Left"), (320, b"Right"))]
+    for n, (x, y, s) in enumerate(items):
+        content += b"/P <</MCID %d>> BDC " % n + line(x, y, s) + b"EMC\n"
+        objs[20 + n] = b"<< /Type /StructElem /S /P /Pg 3 0 R /K %d >>" % n
+        kids.append(b"%d 0 R" % (20 + n))
+    pdf = write_pdf({
+        1: b"<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 10 0 R /MarkInfo << /Marked true >> >>",
+        2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        3: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] /Contents 4 0 R /StructParents 0"
+           b" /Resources << /Font << /F1 5 0 R >> >> >>",
+        4: stream(content),
+        5: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        10: b"<< /Type /StructTreeRoot /K 11 0 R >>",
+        11: b"<< /Type /StructElem /S /Document /K [" + b" ".join(kids) + b"] >>",
+        **objs,
+    })
+    xml = parts(pdf)["word/document.xml"]
+    doc = text(xml)
+    assert doc.index("Chapter One") < doc.index("Left column line 00") < doc.index("Left column line 11") \
+        < doc.index("Right column line 00") < doc.index("Right column line 11")
+    assert "<w:tbl>" not in xml and xml.count('w:num="2"') == 1
+    # the title's part ends with a section break; the columns start on the same page
+    assert xml.count("<w:sectPr") == 2 and xml.rindex("Chapter One") < xml.index("<w:sectPr") < xml.index("Left column line 00")
+    assert '<w:type w:val="continuous"/>' in xml[xml.rindex("<w:sectPr"):]
+
+
+def test_footnote_tagged_inside_its_reference_does_not_split_the_sentence():
+    # Word tags a footnote inside its reference mark: P > Link > Note > P, drawn at the page foot
+    content = (b"/P <</MCID 0>> BDC " + line(72, 760, b"Repairs cost up to sixty lakhs") + b"EMC\n"
+               b"/Span <</MCID 1>> BDC " + line(232, 760, b"3") + b"EMC\n"
+               b"/P <</MCID 2>> BDC " + line(240, 760, b"after the due procedure.") + b"EMC\n"
+               b"/P <</MCID 3>> BDC " + line(72, 60, b"3 Amended vide office memorandum.") + b"EMC\n")
+    pdf = write_pdf({
+        1: b"<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 10 0 R /MarkInfo << /Marked true >> >>",
+        2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        3: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] /Contents 4 0 R /StructParents 0"
+           b" /Resources << /Font << /F1 5 0 R >> >> >>",
+        4: stream(content),
+        5: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        10: b"<< /Type /StructTreeRoot /K 11 0 R /RoleMap << /Footnote /Note >> >>",
+        11: b"<< /Type /StructElem /S /Document /K [12 0 R] >>",
+        12: b"<< /Type /StructElem /S /P /Pg 3 0 R /K [0 13 0 R 2] >>",
+        13: b"<< /Type /StructElem /S /Link /Pg 3 0 R /K [14 0 R 15 0 R] >>",
+        14: b"<< /Type /StructElem /S /Span /Pg 3 0 R /K 1 >>",
+        15: b"<< /Type /StructElem /S /Footnote /Pg 3 0 R /K 16 0 R >>",
+        16: b"<< /Type /StructElem /S /P /Pg 3 0 R /K 3 >>",
+    })
+    paras = [text(p) for p in re.findall(r"<w:p>.*?</w:p>", parts(pdf)["word/document.xml"]) if text(p).strip()]
+    assert paras[0].startswith("Repairs") and "due procedure" in paras[0] and "Amended" not in paras[0]
+    assert any(p.startswith("3 Amended") for p in paras[1:])
+
+
+def test_tree_of_one_figure_per_page_is_read_from_the_layout():
+    # macOS re-saves tag a whole page as one Figure: no paragraphs or lists to go by
+    content = b"/Figure <</MCID 0>> BDC " + line(72, 760, b"1. First item") + line(72, 740, b"2. Second item") + b"EMC\n"
+    pdf = write_pdf({
+        1: b"<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 10 0 R >>",
+        2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        3: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] /Contents 4 0 R /StructParents 0"
+           b" /Resources << /Font << /F1 5 0 R >> >> >>",
+        4: stream(content),
+        5: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        10: b"<< /Type /StructTreeRoot /K 11 0 R /RoleMap << /Article /Art >> >>",
+        11: b"<< /Type /StructElem /S /Document /K 12 0 R >>",
+        12: b"<< /Type /StructElem /S /Article /K 13 0 R >>",
+        13: b"<< /Type /StructElem /S /Figure /Pg 3 0 R /K 0 >>",
+    })
+    assert not p2d.converter.build_document(pdf).tagged
+
+
+def test_list_items_with_hanging_indent_stay_apart():
+    # wrapped items hang under their text; a one-line item may end in a comma
+    body = b"".join(line(x, y, s) for x, y, s in (
+        (90, 760, b"a\\) The procurement was satisfactorily advertised and enough time was given for"),
+        (108, 746, b"the submission of bids by all of the interested parties in the given manner."),
+        (90, 732, b"b\\) The qualification criteria were not unduly restrictive,"),
+        (90, 718, b"c\\) Prices are reasonable in comparison to market rates.")))
+    doc = parts(untagged(body))["word/document.xml"]
+    assert doc.count("<w:numPr>") == 3 and "b) " not in text(doc) and "c) " not in text(doc)
+
+
+def test_highlight_annotation_shades_the_words_it_covers():
+    content = line(72, 760, b"Only the middle words are marked here")
+    pdf = write_pdf({
+        1: b"<< /Type /Catalog /Pages 2 0 R >>",
+        2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        3: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] /Contents 4 0 R /Annots [6 0 R]"
+           b" /Resources << /Font << /F1 5 0 R >> >> >>",
+        4: stream(content),
+        5: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        # over "middle words" (Helvetica 11: x 116..183)
+        6: b"<< /Type /Annot /Subtype /Highlight /C [1 1 0] /Rect [115 756 185 772]"
+           b" /QuadPoints [115 772 185 772 115 756 185 756] >>",
+    })
+    doc = parts(pdf)["word/document.xml"]
+    shaded = re.findall(r'<w:shd w:val="clear" w:color="auto" w:fill="FFFF00"/>.*?<w:t[^>]*>([^<]*)', doc)
+    assert [t.strip() for t in shaded] == ["middle words"]
+    # an underline annotation underlines them in its colour instead
+    red = pdf.replace(b"/Highlight /C [1 1 0]", b"/Underline /C [1 0 0]")
+    doc = parts(red)["word/document.xml"]
+    lined = re.findall(r'<w:u w:val="single" w:color="FF0000"/>.*?<w:t[^>]*>([^<]*)', doc)
+    assert [t.strip() for t in lined] == ["middle words"] and "w:shd" not in doc
+
+
+def untagged_img():
+    img = bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0])
+    return (b"<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB"
+            b" /BitsPerComponent 8 /Length %d >>\nstream\n" % len(img) + img + b"\nendstream")
+
+
+def n_pages(contents):
+    """An untagged PDF with one page per content stream (Helvetica as /F1)."""
+    n = len(contents)
+    objs = {1: b"<< /Type /Catalog /Pages 2 0 R >>",
+            2: b"<< /Type /Pages /Kids [%s] /Count %d >>" % (b" ".join(b"%d 0 R" % (10 + 2 * i) for i in range(n)), n),
+            3: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+            4: untagged_img()}
+    for i, body in enumerate(contents):
+        objs[10 + 2 * i] = (b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] /Contents %d 0 R"
+                            b" /Resources << /Font << /F1 3 0 R >> /XObject << /Im1 4 0 R >> >> >>" % (11 + 2 * i))
+        objs[11 + 2 * i] = stream(body)
+    return write_pdf(objs)
+
+
+def test_untagged_two_column_page_reads_down_each_column():
+    body = line(230, 790, b"Glossary of Terms")
+    for i in range(14):
+        body += line(72, 750 - 16 * i, b"Left entry %02d with a few more words" % i)
+        body += line(320, 750 - 16 * i, b"Right entry %02d with a few more words" % i)
+    doc = parts(n_pages([body]))["word/document.xml"]
+    t = text(doc)
+    assert t.index("Glossary") < t.index("Left entry 00") < t.index("Left entry 13") < t.index("Right entry 00")
+    assert doc.count('w:num="2"') == 1 and '<w:br w:type="column"/>' in doc   # the right column starts as the PDF's does
+
+
+def test_alternating_headers_become_odd_and_even_page_headers():
+    # the book title on odd pages, the chapter on even ones; page numbers in roman numerals
+    romans = [b"i", b"ii", b"iii", b"iv", b"v", b"vi", b"vii", b"viii"]
+    pages = []
+    for k in range(8):
+        head = b"Book Title Here" if k % 2 == 0 else b"Chapter One Name" if k < 7 else b"Chapter Two Name"
+        pages.append(line(72, 800, head) + line(300, 40, romans[k]) +
+                     b"".join(line(72, 740 - 20 * j, b"Body text %d of page %d goes here." % (j, k)) for j in range(5)))
+    x = parts(n_pages(pages))
+    doc = x["word/document.xml"]
+    assert "<w:evenAndOddHeaders/>" in x["word/settings.xml"]
+    assert doc.count("<w:sectPr") == 2 and 'w:type="even"' in doc   # a new section where the chapter changes
+    assert "Chapter One" not in text(doc) and "Book Title" not in text(doc)
+    assert 'w:fmt="lowerRoman"' in doc and any("PAGE" in v for k, v in x.items() if "footer" in k)
+
+
+def test_page_drawn_without_text_becomes_one_figure():
+    boxes = b"".join(b"%d %d 30 30 re f\n" % (72 + 40 * c, 600 + 40 * r) for r in range(3) for c in range(4))
+    doc = parts(untagged(boxes))["word/document.xml"]
+    # boxes drawn one after another in one colour: one shape of all twelve
+    assert "<w:tbl>" not in doc and doc.count("<wps:wsp>") == 1 and doc.count("<a:moveTo>") == 12
+
+
+def test_blank_page_stays_a_blank_page():
+    # a book's title page, its blank back, then the text: the text starts on the third page
+    doc = parts(n_pages([line(220, 600, b"Title Page"), b"", line(72, 760, b"Text of the third page.")]))["word/document.xml"]
+    assert doc.count("<w:pageBreakBefore/>") == 2
+
+
+def test_spaced_glossary_entries_and_items_after_a_colon_stay_apart():
+    # entries 18pt apart, their wrapped lines 14pt; the first term's gap does not split an entry
+    body, y = b"", 760
+    for term in (b"DMI&SP", b"DoE", b"DP", b"EMD"):
+        body += line(72, y, term) + line(130, y, b"Domestically Manufactured Iron and Steel Products of the Goods Policy and") + \
+            line(72, y - 14, b"the rest of the entry")
+        y -= 32
+    body += line(72, y, b"Award is made as per the following procedure:") + line(72, y - 14, b"i\\) the lowest bid is L1.")
+    t = [p for p in re.findall(r"<w:p>.*?</w:p>", parts(untagged(body))["word/document.xml"]) if text(p).strip()]
+    assert len(t) == 6 and all("rest of the entry" in text(p) for p in t[:4]) and "lowest" not in text(t[4])
+
+
+def test_engineering_drawing_becomes_one_svg_picture():
+    # a sheet of valve symbols (slanted strokes) with tag labels: kept as drawn, as one picture
+    body = b"".join(b"%d %d m %d %d l S\n" % (x, y, x + 12, y + 12) for x in range(40, 560, 26) for y in range(60, 800, 50))
+    body += b"".join(line(40 + 130 * k, 52, b"V-10%d" % k) for k in range(4))
+    x = parts(untagged(body))
+    doc = x["word/document.xml"]
+    assert "svgBlip" in doc and doc.count("<w:drawing>") == 1 and "V-10" not in text(doc)
+    assert 'Extension="svg" ContentType="image/svg+xml"' in x["[Content_Types].xml"]
+    z = zipfile.ZipFile(io.BytesIO(p2d.convert_bytes(untagged(body))))
+    svg = next(z.read(n).decode() for n in z.namelist() if n.endswith(".svg"))
+    assert "V-102" in svg and svg.count("<path") == 300
+
+
+def test_logo_beside_a_title_that_changes_per_part_is_header():
+    pages = []
+    titles = (b"INVITATION FOR BID", b"BID DATA SHEET", b"GENERAL CONDITIONS", b"SPECIAL CONDITIONS")
+    for k in range(8):   # each part's title on two pages only: the logo beside it is what repeats
+        title = titles[k // 2]
+        pages.append(b"q 50 0 0 50 36 760 cm /Im1 Do Q\n" + line(150, 780, title) +
+                     b"".join(line(72, 700 - 20 * j, b"Clause %d of page %d says something here." % (j, k)) for j in range(6)))
+    x = parts(n_pages(pages))
+    assert "INVITATION" not in text(x["word/document.xml"]) and "SPECIAL" not in text(x["word/document.xml"])
+    heads = " ".join(text(v) for k, v in x.items() if "header" in k)
+    assert "INVITATION FOR BID" in heads and "SPECIAL CONDITIONS" in heads
+
+
+def test_page_of_outlined_lettering_becomes_one_svg_picture():
+    # text drawn as letter shapes (curves), no real text: kept as drawn, however few its strokes cover
+    body = b"".join(b"%d %d m %d %d %d %d %d %d c f\n" % (x, y, x, y + 6, x + 4, y + 6, x + 4, y)
+                    for x in range(72, 272, 8) for y in range(700, 780, 7))
+    doc = parts(untagged(body))["word/document.xml"]
+    assert "svgBlip" in doc and doc.count("<w:drawing>") == 1 and "<wps:wsp>" not in doc
+
+
+def test_list_of_label_and_text_lines_at_an_even_pitch_stays_apart():
+    # 'ANNEXURE B:  Proforma ...' under 'ANNEXURE A:  Proforma ...', every line 14pt below the last and
+    # as long as the page's other lines; the space after 'ANNEXURE' is a little wider than usual
+    long = b"Proforma for Bank Guarantee in lieu of Earnest Money"
+    body = b"".join(line(72, 760 - 14 * k, b"Clause %d says that the vendor shall furnish the guarantee in time." % k)
+                    for k in range(3))
+    body += b"".join(line(72, 700 - 32 * k, b"Paragraph %d of the conditions of the purchase order goes here." % k)
+                     for k in range(3))
+    for k in range(4):
+        y = 560 - 14 * k
+        body += line(72, y, b"ANNEXURE") + line(132, y, b"ABCD"[k:k + 1] + b":") + line(160, y, long)
+    paras = [text(p) for p in re.findall(r"<w:p>.*?</w:p>", parts(untagged(body))["word/document.xml"])]
+    assert sum("ANNEXURE" in p for p in paras) == 4
+
+
+def test_typed_blank_line_between_clauses_keeps_their_gap_and_indent():
+    # clauses 14pt apart with a line of spaces between them, wrapped lines hanging under the text
+    body = b""
+    y = 760
+    for n in (1, 2, 3):
+        body += line(72, y, b"10.%d   The Vendor shall not assign the Contract in whole or part without" % n) + \
+            line(108, y - 14, b"the prior written consent of the Owner.") + line(72, y - 28, b" ")
+        y -= 42
+    doc = parts(untagged(body))["word/document.xml"]
+    clauses = [p for p in re.findall(r"<w:p>.*?</w:p>", doc) if "Vendor" in text(p)]
+    assert len(clauses) == 3 and all("prior written" in text(p) and "not obtain" not in text(p) for p in clauses)
+    assert all(re.search(r'w:ind w:left="(\d+)"', p) and int(re.search(r'w:ind w:left="(\d+)"', p).group(1)) > 500
+               for p in clauses)   # the wrapped line's indent, not the blank line's
+
+
+def test_twin_entry_tells_the_next_entry_from_a_wrapped_line():
+    from p2d.layout.untagged import _twin_entry
+    from p2d.page.items import Span
+
+    def ln(y, *parts):
+        return [Span(text=t, x0=x, x1=x + 6 * len(t), y=y, size=12, font=None, color=None, mcid=None, art=None,
+                     page=0, space_w=3.3, seq=0) for x, t in parts]
+    first = ln(650, (89, "ANNEXURE"), (163, "A:"), (196, "Proforma for Bank Guarantee"))
+    assert _twin_entry(first, ln(664, (89, "ANNEXURE"), (163, "B:"), (196, "Proforma for Letter of Credit")))
+    assert not _twin_entry(first, ln(664, (196, "Material(s) of the issue")))   # its wrapped line
+
+
+def test_frame_around_a_marked_footer_goes_with_the_footer():
+    # a title block at the page foot: its text marked as a footer artifact, its grid drawn unmarked
+    frame = b"72 40 m 520 40 l S 72 90 m 520 90 l S 72 65 m 520 65 l S " + \
+        b"".join(b"%d 40 m %d 90 l S " % (x, x) for x in (72, 300, 520))
+    foot = b"/Artifact << /Type /Pagination /Subtype /Footer >> BDC " + line(310, 72, b"Document No. VC-0001") + \
+        line(310, 48, b"Page 1 of 3") + b"EMC "
+    pages = [frame + foot + b"".join(line(72, 760 - 20 * j, b"Clause %d of page %d says something here." % (j, k))
+                                     for j in range(8)) for k in range(3)]
+    x = parts(n_pages(pages))
+    assert "<w:tbl>" not in x["word/document.xml"] and "Document No" not in text(x["word/document.xml"])
+
+
+def test_header_repeated_only_within_one_merged_part_is_a_header():
+    # ten pages from three documents: each repeats its own header at the page top on 3 or 4 pages,
+    # under half of them, and its own footer
+    pages = []
+    for k in range(10):
+        part = (b"BALL VALVES", b"ACTUATORS", b"PAINTING")[min(k // 3, 2)]
+        pages.append(line(150, 815, b"STANDARD SPECIFICATION FOR " + part) + line(72, 20, b"FORMAT NO. " + part) +
+                     b"".join(line(72, 700 - 20 * j, b"Clause %d of page %d says something here." % (j, k)) for j in range(6)))
+    x = parts(n_pages(pages))
+    body = text(x["word/document.xml"])
+    assert "STANDARD SPECIFICATION" not in body and "FORMAT NO" not in body
+    heads = " ".join(text(v) for k, v in x.items() if "header" in k)
+    assert "BALL VALVES" in heads and "ACTUATORS" in heads

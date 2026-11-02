@@ -70,15 +70,22 @@ and raise `p2d.PDFError` for files that cannot be converted.
 The right strategy is chosen automatically for every file. A tagged PDF with untagged parts
 (scanned pages or other documents merged into it) gets both: its tagged pages are converted
 from their structure, the rest from their layout, and pictures outside the structure are kept.
+A structure tree that only marks whole pages as pictures (as PDFs re-saved on macOS often have)
+says nothing about paragraphs or tables, so such files are read from the page layout.
 
 ### Text and formatting
 
 - Fonts, sizes, bold, italic, underline, colour, superscript and subscript
 - Alignment, indents, line spacing and spacing between paragraphs
-- Tab stops for columns of text and right-aligned items, dot leaders in tables of contents
+- Tab stops for columns of text and right-aligned items, dot leaders in tables of contents; the
+  stretched spaces of justified lines stay spaces
+- Footnotes tagged inside their reference mark become their own paragraph, so the sentence around
+  the mark stays whole
 - Bullet and numbered lists with their indents; in untagged PDFs `1.`, `2)`, `(3)`, `a.`, `(b)`,
   `iv.` and `A)` labels become real Word numbering, restarting wherever the PDF's list restarts,
-  and outline numbers (`5.1`, `2.3.4`) become multi-level Word numbering showing the same numbers
+  and outline numbers (`5.1`, `2.3.4`) become multi-level Word numbering showing the same numbers;
+  items whose text hangs under their label (`a)`, `ii)`) stay apart even when they end in a comma,
+  and glossary entries ("FAS   Free Alongside Ship") are one paragraph each
 - Sideways text: vertical text in a table cell keeps its direction, and a vertical line
   elsewhere (a margin note, a sidebar) becomes a vertical text box at its place; text turned to
   any other angle (a stamp, an upside-down label) becomes a text box turned the same way, also
@@ -89,6 +96,8 @@ from their structure, the rest from their layout, and pictures outside the struc
 - Lines separated by blank lines inside one paragraph (signature blocks, address blocks) stay
   apart, with pictures such as QR codes or signatures kept in their place between them
 - Clickable web and e-mail links
+- Highlights and underlines added to the PDF (annotations, e.g. from Preview or Acrobat) shade or
+  underline the words they cover, in their colour
 
 ### Tables
 
@@ -123,14 +132,31 @@ from their structure, the rest from their layout, and pictures outside the struc
   to its clip even where the clip runs across a turned picture diagonally
 - Shapes, callouts and text drawn over a picture, kept together with it
 - Stand-alone lines and rules, and borders drawn around a whole page
+- Engineering drawings (P&IDs, single-line diagrams, layouts and GA drawings: hundreds of symbols
+  and slanted lines with scattered labels) are kept as one picture per sheet, exactly as drawn: an
+  SVG, so it stays sharp at any zoom. Sheets larger than Word allows (A1, A0) are scaled down to
+  Word's largest page (22 in) with the drawing filling it. Pages whose text is drawn as outlined
+  letter shapes, which have no real text to rebuild, are kept the same way
 
 ### Pages
 
 - Page size, orientation and margins, with a new section wherever they change
+- Pages set in two columns (rule books, glossaries) become two-column Word sections: the text
+  flows down the left column and on into the right one, with titles and footnotes across the page
+  kept full width; side labels ("Rule 3", "(iv)") keep their hanging indents inside each column, and
+  a page that switches between one and two columns starts a new page. In untagged PDFs each
+  column ends where the PDF's does (a column break)
 - Pages rotated in the PDF are converted the way they are displayed, and pages printed
   sideways (a landscape form across a portrait page) are turned upright as landscape pages
-- Headers and footers, with live page numbers ("Page 3 of 10", "Sheet 3 of 10", "Seite 3 von 10" …)
-  and the lines drawn under a letterhead or above a footer
+- Headers and footers, with live page numbers ("Page 3 of 10", "Sheet 3 of 10", "Seite 3 von 10" …,
+  and roman numerals in front matter) and the lines drawn under a letterhead or above a footer;
+  books with the title on odd pages and the chapter on even ones get Word's odd and even page
+  headers, with a new section per chapter; a logo repeated beside a title that changes from part to
+  part ("INVITATION FOR BID", "SPECIAL CONDITIONS") makes a header per part; in a PDF merged from
+  several documents, a header or footer repeated at the page edge on three pages in a row is
+  recognised even though each document repeats its own only on its own pages
+- A page drawn without any text (a cover whose title and emblem are shapes) becomes one figure
+- Blank pages (the back of a title page, a chapter ending on an odd page) stay blank pages
 - Watermarks (the same picture behind the text on every page) stay behind the text, in their place
 - Text flows on from one PDF page to the next, so no page is left half empty when Word fills
   pages differently; a new page starts only where the PDF starts a part on a fresh page: the page
@@ -139,7 +165,11 @@ from their structure, the rest from their layout, and pictures outside the struc
 - Text placed outside the visible page (left behind by some PDF generators) is left out, unless it
   continues a line that starts on the page
 - Text a tagged PDF draws but leaves out of its tag tree (broken tags, e.g. in documents
-  assembled from several files) is kept and placed where it stands on the page
+  assembled from several files) is kept and placed where it stands on the page; whole pages no
+  tag points to are read from their layout, so their ruled tables, headers and footers come out
+  as on an untagged page
+- A frame drawn around a page footer (a title block with "Document No." and the page number)
+  goes into the footer with its text, not into the body as an empty table
 
 ## Templates from several PDFs (docxtpl / Jinja2)
 
@@ -201,22 +231,17 @@ double-click the line between two pages to turn it off.
   reds and blues can look a little different, and spot colours (Separation, DeviceN) and Lab
   colours are approximated. Photos that have to be decoded (CMYK JPEGs, lossy JPEG 2000) are
   stored again as RGB JPEGs at quality 90; lossless JPEG 2000 images are kept exact, as PNG.
-- **Rotated content:** pictures drawn at an angle other than a quarter turn are placed upright,
-  and text printed sideways on a page that is not itself rotated is not turned back.
-- **Technical drawings** made only of lines and outlined lettering (no text, no picture) cannot
-  be redrawn: they come out as scattered fragments of lines and boxes, often over several pages.
-- **Tables without drawn lines** in untagged PDFs become text aligned with tab stops rather
-  than Word tables. Numbered lists in untagged PDFs keep their numbers as text.
+- **Engineering drawings** come out as pictures (SVG), so their labels cannot be edited in Word.
+  Word 2016 or later (and LibreOffice) shows them; older Word versions show an empty page instead.
+- **Footnotes** stay ordinary paragraphs where the PDF prints them (a page or column foot), so in
+  Word, which fills pages differently, they can end up in the middle of the text.
 - **Hyphenation:** a word split by a hyphen at the end of a line keeps its hyphen once the lines
   are joined, because it cannot be told apart from a real hyphenated word.
 - **Fonts:** fonts that are missing on the computer opening the document are replaced by Word,
   which can move line and page breaks. TeX documents use Latin Modern, which falls back to
   Times New Roman, Arial or Courier New when it is not installed.
-- **Page flow:** each PDF page normally starts a new page in Word. After a page filled to its
-  bottom edge the text flows on instead, so that a line Word needs extra room for is not left
-  alone on a page.
-- **Viewing in Word:** if pages appear without gaps and headers or footers seem to be missing,
-  Word's "hide white space" view is on. Double-click the line between two pages to turn it off.
+- **Page count:** text flows on from page to page, so the Word document can have a few more or
+  fewer pages than the PDF.
 
 ## License
 
