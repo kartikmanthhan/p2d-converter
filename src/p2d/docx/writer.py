@@ -6,6 +6,7 @@ import zipfile
 from xml.sax.saxutils import escape, quoteattr
 
 from ..model import Para, Table
+from ..model.drawing import BLANK_PNG
 
 W_NS = ('xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
@@ -90,8 +91,13 @@ class _Part:
         if f.size:
             hp = max(2, int(round(f.size * 2)))
             x.append('<w:sz w:val="%d"/><w:szCs w:val="%d"/>' % (hp, hp))
-        if f.underline:
+        fill, uline = f.mark or (None, None)
+        if uline:   # underlined by an annotation: in its colour
+            x.append('<w:u w:val="single" w:color="%s"/>' % uline)
+        elif f.underline:
             x.append('<w:u w:val="single"/>')
+        if fill:   # highlighted in the PDF: shaded in its exact colour (w:highlight has 16 colours)
+            x.append('<w:shd w:val="clear" w:color="auto" w:fill="%s"/>' % fill)
         if f.vert:
             x.append('<w:vertAlign w:val="%s"/>' % f.vert)
         return "<w:rPr>%s</w:rPr>" % "".join(x)
@@ -104,15 +110,22 @@ class _Part:
                     % (r.extra, self.rpr(r.fmt), _t(r.text.strip() or "1")))
         if r.kind == "img":
             return self.image(*r.extra, floating=self.floating)
+        if r.kind == "colbreak":   # the PDF's column ends here: the text goes on in the next column
+            return '<w:r><w:br w:type="column"/></w:r>'
+
         parts = r.text.split("\t")
         inner = "<w:tab/>".join('<w:t xml:space="preserve">%s</w:t>' % _t(p) for p in parts if True)
         return "<w:r>%s%s</w:r>" % (self.rpr(r.fmt), inner)
 
     def image(self, ext, data, w_pt, h_pt, pos=None, crop=None, orient=(0, False), floating=False, yoff=0.0):
         """w_pt x h_pt is the picture's footprint on the page; orient turns and mirrors it there."""
-        name = self.w.media.get(data)
-        if name is None:
-            name = self.w.media[data] = "image%d.%s" % (len(self.w.media) + 1, ext)
+        blip_ext = ""
+        if ext == "svg":   # Word 2016+ shows the SVG; older versions the PNG beside it
+            blip_ext = ('<a:extLst><a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}"><asvg:svgBlip '
+                        'xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="%s"/>'
+                        '</a:ext></a:extLst>' % self.rel("image", "media/" + self._media("svg", data)))
+            ext, data = "png", BLANK_PNG
+        name = self._media(ext, data)
         rid = self.rel("image", "media/" + name)
         self.w.ids += 1
         n = self.w.ids
@@ -154,10 +167,16 @@ class _Part:
                 '<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr>'
                 '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
                 '<pic:pic><pic:nvPicPr><pic:cNvPr id="%d" name="%s"/><pic:cNvPicPr/></pic:nvPicPr>'
-                '<pic:blipFill><a:blip r:embed="%s"/>%s<a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
+                '<pic:blipFill><a:blip r:embed="%s">%s</a:blip>%s<a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
                 '<pic:spPr><a:xfrm%s><a:off x="0" y="0"/><a:ext cx="%d" cy="%d"/></a:xfrm>%s</pic:spPr></pic:pic>'
-                '</a:graphicData></a:graphic>' % (n, n, n, name, rid, src_rect, xfrm, cx, cy, geom))
+                '</a:graphicData></a:graphic>' % (n, n, n, name, rid, blip_ext, src_rect, xfrm, cx, cy, geom))
         return '<w:r><w:drawing>' + head + body + tail + '</w:drawing></w:r>'
+
+    def _media(self, ext, data):
+        """Part name of the picture (identical pictures stored once)."""
+        if data not in self.w.media:
+            self.w.media[data] = "image%d.%s" % (len(self.w.media) + 1, ext)
+        return self.w.media[data]
 
     # -- blocks
     def _anchor(self, x, yoff, w, h, z, uri, inner):
@@ -420,6 +439,12 @@ class _Part:
         return "".join(out)
 
 
+def _pg_num(sec):
+    attrs = ' w:fmt="%s"' % sec.pg_fmt if sec.pg_fmt else ""
+    attrs += ' w:start="%d"' % sec.pg_start if sec.pg_start is not None else ""
+    return "<w:pgNumType%s/>" % attrs if attrs else ""
+
+
 # Print Layout at 100%, current (non-compatibility) layout engine. Without a settings part
 # Word opens the file in Compatibility Mode, which also changes how pages are laid out.
 SETTINGS_XML = XML_HEAD + (
@@ -506,6 +531,9 @@ def _shape_xml(path, ox, oy, cx, cy):
 
 
 # fonts the converter names that Word rarely has: the font table tells Word what to fall back to
+# an empty header/footer: 1pt high, so on a page without margins (a drawing) it takes no room
+_EMPTY_P = '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>'
+
 _FONT_FALLBACK = {"Latin Modern Roman": ("Times New Roman", "roman"), "Latin Modern Sans": ("Arial", "swiss"),
                   "Latin Modern Mono": ("Courier New", "modern"),
                   # Office 365's newer default fonts, missing from older Word and other editors
@@ -531,27 +559,39 @@ class DocxWriter:
         """Header/footer part for these blocks; identical parts are written once."""
         tag = "hdr" if kind == "header" else "ftr"
         part = _Part(self)
-        xml = XML_HEAD + "<w:%s %s>%s</w:%s>" % (tag, W_NS, part.blocks(blocks or []) or "<w:p/>", tag)
+        xml = XML_HEAD + "<w:%s %s>%s</w:%s>" % (tag, W_NS, part.blocks(blocks or []) or _EMPTY_P, tag)
         key = re.sub(r'(?:wp:docPr|pic:cNvPr) id="\d+"', "", xml)
         if key not in parts:
             name = "%s%d.xml" % (kind, sum(1 for n in parts.values() if n[0].startswith(kind)) + 1)
             parts[key] = (name, xml, part, main.rel(kind, name))
         return parts[key][3]
 
-    def _sect(self, sec, main, parts):
+    def _sect(self, sec, main, parts, cols=None, start="nextPage", head=True):
+        """sectPr for a PDF section, or for a part of one (where the page changes between one and
+        two columns). Only its first part (head) restarts the page numbering and has the
+        first-page header; the others keep them going. cols: the two text columns' edges."""
+        first_page = head and (sec.first_header is not None or sec.first_footer is not None)
         refs = ""
         for kind, dflt, first in (("header", sec.header, sec.first_header), ("footer", sec.footer, sec.first_footer)):
             refs += '<w:%sReference w:type="default" r:id="%s"/>' % (kind, self._hf_part(kind, dflt, main, parts))
-            if sec.first_header is not None or sec.first_footer is not None:
+            if self.doc.even_odd:   # the setting covers every section: one without its own repeats the default
+                even = sec.even_header if kind == "header" else sec.even_footer
+                refs += '<w:%sReference w:type="even" r:id="%s"/>' % (kind, self._hf_part(kind, dflt if even is None else even, main, parts))
+            if first_page:
                 refs += '<w:%sReference w:type="first" r:id="%s"/>' % (kind, self._hf_part(kind, first, main, parts))
         mt, mr, mb, ml = sec.margins
-        return ('<w:sectPr>%s<w:type w:val="nextPage"/><w:pgSz w:w="%d" w:h="%d"%s/>'
+        columns = ""
+        if cols:
+            fl, r1, l2, fr = cols
+            columns = ('<w:cols w:num="2" w:space="%d" w:equalWidth="0"><w:col w:w="%d" w:space="%d"/><w:col w:w="%d"/></w:cols>'
+                       % (tw(l2 - r1), tw(r1 - fl), tw(l2 - r1), tw(fr - l2)))
+        return ('<w:sectPr>%s<w:type w:val="%s"/><w:pgSz w:w="%d" w:h="%d"%s/>'
                 '<w:pgMar w:top="%d" w:right="%d" w:bottom="%d" w:left="%d" w:header="%d" w:footer="%d" w:gutter="0"/>'
-                '%s%s</w:sectPr>'
-                % (refs, tw(sec.w), tw(sec.h), ' w:orient="landscape"' if sec.w > sec.h else "",
+                '%s%s%s</w:sectPr>'
+                % (refs, start, tw(sec.w), tw(sec.h), ' w:orient="landscape"' if sec.w > sec.h else "",
                    tw(mt), tw(mr), tw(mb), tw(ml), tw(sec.header_dist), tw(sec.footer_dist),
-                   '<w:pgNumType w:start="%d"/>' % sec.pg_start if sec.pg_start is not None else "",
-                   "<w:titlePg/>" if sec.first_header is not None or sec.first_footer is not None else ""))
+                   _pg_num(sec) if head else "",
+                   columns, "<w:titlePg/>" if first_page else ""))
 
     def save(self, path):
         doc = self.doc
@@ -565,12 +605,25 @@ class DocxWriter:
         body = []
         cur = 0
         prev = None
+        cols, start = (doc.blocks[0].cols if doc.blocks else None), "nextPage"   # the open (part of a) section
+        head = True   # the open part is the first of its section
+
+        def section_break():
+            # an (invisible) paragraph carrying the properties of the section it ends
+            body.append("<w:p><w:pPr>%s%s</w:pPr></w:p>" % (_EMPTY_PPR, self._sect(doc.sections[cur], main, parts, cols, start, head)))
         for b in doc.blocks:
             si = doc.page_section[min(b.page0, len(doc.page_section) - 1)]
-            while si > cur:
-                # section break: an (invisible) paragraph carrying the previous section's properties
-                body.append("<w:p><w:pPr>%s%s</w:pPr></w:p>" % (_EMPTY_PPR, self._sect(doc.sections[cur], main, parts)))
-                cur += 1
+            if si > cur:
+                while si > cur:
+                    section_break()
+                    cur += 1
+                    cols, start, head = None, "nextPage", True
+                cols = b.cols
+                b.page_break = False
+                prev = None
+            elif b.cols != cols:   # one column <-> two columns: a new section part, on a new page if the PDF starts one
+                section_break()
+                cols, start, head = b.cols, ("nextPage" if b.page_break else "continuous"), False
                 b.page_break = False
                 prev = None
             if isinstance(b, Table) and isinstance(prev, Table):
@@ -578,9 +631,10 @@ class DocxWriter:
             body.append(main.para(b) if isinstance(b, Para) else main.table(b))
             prev = b
         while cur < len(doc.sections) - 1:
-            body.append("<w:p><w:pPr>%s%s</w:pPr></w:p>" % (_EMPTY_PPR, self._sect(doc.sections[cur], main, parts)))
+            section_break()
             cur += 1
-        body.append(self._sect(doc.sections[cur], main, parts))
+            cols, start, head = None, "nextPage", True
+        body.append(self._sect(doc.sections[cur], main, parts, cols, start, head))
         document = XML_HEAD + "<w:document %s><w:body>%s</w:body></w:document>" % (W_NS, "".join(body))
 
         exts = {n.rsplit(".", 1)[1] for n in self.media.values()}
@@ -588,7 +642,7 @@ class DocxWriter:
         ctypes = ('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
                   '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
                   '<Default Extension="xml" ContentType="application/xml"/>'
-                  + "".join('<Default Extension="%s" ContentType="image/%s"/>' % (e, e) for e in sorted(exts))
+                  + "".join('<Default Extension="%s" ContentType="image/%s"/>' % (e, "svg+xml" if e == "svg" else e) for e in sorted(exts))
                   + '<Override PartName="/word/document.xml" ContentType="%sdocument.main+xml"/>' % CT
                   + '<Override PartName="/word/styles.xml" ContentType="%sstyles+xml"/>' % CT
                   + '<Override PartName="/word/settings.xml" ContentType="%ssettings+xml"/>' % CT
@@ -612,7 +666,8 @@ class DocxWriter:
             z.writestr("word/document.xml", document)
             z.writestr("word/_rels/document.xml.rels", main.rels_xml())
             z.writestr("word/styles.xml", _styles(doc))
-            z.writestr("word/settings.xml", SETTINGS_XML)
+            z.writestr("word/settings.xml", SETTINGS_XML.replace(
+                "<w:characterSpacingControl", "<w:evenAndOddHeaders/><w:characterSpacingControl") if doc.even_odd else SETTINGS_XML)
             z.writestr("word/fontTable.xml", XML_HEAD + '<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
                        + "".join(_font_entry(f) for f in sorted(self.fonts)) + "</w:fonts>")
             now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())

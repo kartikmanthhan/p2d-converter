@@ -1,9 +1,10 @@
 """Layout helpers shared, unchanged, by the tagged and untagged converters."""
+import bisect
 import collections
 import math
 import re
 
-from ..model import Document, Fmt, Para, Run, image_data
+from ..model import Document, Fmt, Para, Run, Table, image_data
 
 BULLET_CHARS = set("•▪▫■□●○◦❖➢✓✔∙·⁃-–—o➤►→♦◆*")
 
@@ -11,7 +12,7 @@ BULLET_CHARS = set("•▪▫■□●○◦❖➢✓✔∙·⁃-–—o➤►�
 def _fmt(span, underline=False, vert=None):
     f = span.font
     return Fmt(f.family, round(span.size * 2) / 2, f.bold, f.italic,
-               span.color if span.color and span.color != "000000" else None, underline, vert)
+               span.color if span.color and span.color != "000000" else None, underline, vert, mark=span.mark)
 
 
 def _lines(spans):
@@ -111,6 +112,7 @@ class Builder:
                 if prev and not prev[-1].isspace() and not prev.endswith(("-", "‐", "/")):
                     add(" ", runs[-1].fmt if runs[-1].kind == "t" else None)
             prev_s = None
+            ink_end, blanks, blank_chars = None, 0, 0
             for s in line:
                 vert = None
                 if s.size < base_size * 0.85:
@@ -124,6 +126,15 @@ class Builder:
                            if s.angle == 270 else _along_gap(prev_s, s))
                     if gap > 0.2 * s.size and not prev_s.text[-1:].isspace() and not s.text[:1].isspace():
                         add(" ", fmt)
+                elif prev_s is not None and blanks and ink_end is not None and s.text.strip() and s.ix0 - ink_end > max(
+                        4 * max(prev_s.space_w, 1.0), 12) + 1.5 * blank_chars * max(prev_s.space_w, 1.0):
+                    # a stretch far wider than its spaces (Word's Print to PDF writes a tab as spaces
+                    # placed one by one across it): a tab, as no run of spaces lines the text up in Word
+                    while runs and runs[-1].kind == "t" and not runs[-1].text.strip():
+                        runs.pop()
+                    if runs and runs[-1].kind == "t":
+                        runs[-1].text = runs[-1].text.rstrip()
+                    runs.append(Run(kind="tab", extra=s.ix0))
                 elif prev_s is not None:
                     gap = s.x0 - prev_s.x1
                     sw = max(prev_s.space_w, 1.0)
@@ -136,6 +147,10 @@ class Builder:
                         runs.append(Run(kind="tab", extra=s.ix0))
                 add(s.text, fmt)
                 prev_s = s
+                if s.text.strip():   # where the visible text ends, and the blank pieces after it
+                    ink_end, blanks, blank_chars = s.ix1, 0, len(s.text) - len(s.text.rstrip())
+                else:
+                    blanks, blank_chars = blanks + 1, blank_chars + len(s.text)
         return runs
 
     def para_from_spans(self, spans, style="Normal", frame=None, label=None):
@@ -189,7 +204,7 @@ class Builder:
         strip_of, prev = {}, None
         for im in sorted(pc.images, key=lambda i: i.seq):
             if (prev is not None and im.art is None and prev.art is None and im.x1 - im.x0 > 50
-                    and abs(im.x0 - prev.x0) < 1.5 and abs(im.x1 - prev.x1) < 1.5
+                    and min(im.x1, prev.x1) - max(im.x0, prev.x0) >= 0.9 * max(im.x1 - im.x0, prev.x1 - prev.x0)
                     and (abs(im.y0 - prev.y1) < 1.5 or abs(im.y1 - prev.y0) < 1.5)):
                 root = strip_of.get(id(prev), prev)
                 strip_of[id(im)] = root
@@ -214,6 +229,8 @@ class Builder:
                     root = base_of.get(id(b), b)
                     base_of[id(im)] = root
                     self.stacked.setdefault(id(root), []).append(im)
+                    # the strips it carries go along with it
+                    self.stacked[id(root)] += self.stacked.pop(id(im), [])
                     break
             else:
                 keep.append(im)
@@ -391,6 +408,106 @@ def _clip_to_unit(poly):
         poly = out
     return poly
 
+def _columns(out, pcs, skip=lambda page, span: False):
+    """Pages set in two columns (a newspaper-style Word section) -> {page: (left column's left
+    and right edge, right column's left and right edge)}. A page counts when a gap no line crosses
+    runs down the middle of its text (a title may cross it, table lines may not) with eight or more long lines on each side; pages next to
+    those whose text keeps clear of the same gap (a column that ends early) count too."""
+    def page_spans(i):
+        notes = _notes_top(out, pcs[i], i)   # footnotes may run across both columns
+        return [s for s in pcs[i].spans if s.art is None and s.angle == 0 and s.text.strip() and not skip(i, s)
+                and s.y < notes]
+
+    def lines(sp, g):
+        out = collections.defaultdict(list)
+        for s in sp:
+            if s.ix1 <= g or s.ix0 >= g:
+                out[(s.ix0 >= g, round(s.y))].append(s)
+        return out
+
+    def ruled(i, g):   # table lines drawn across the gap (whole or cell by cell): a grid, not two columns of text
+        ends = collections.defaultdict(set)
+        for x0, y0, x1, y1, _, _ in pcs[i].rects:
+            if y1 - y0 <= 2.5 and x1 - x0 > 8:
+                if x0 < g - 4 and x1 > g - 8:
+                    ends[round(y0)].add("left")
+                if x1 > g + 4 and x0 < g + 8:
+                    ends[round(y0)].add("right")
+        return sum(1 for v in ends.values() if len(v) == 2) >= 3
+
+    def long_lines(sp, g, fl, fr):
+        long = [0, 0]
+        for (right, _), ln in lines(sp, g).items():
+            if max(s.ix1 for s in ln) - min(s.ix0 for s in ln) >= 0.5 * ((fr - g) if right else (g - fl)):
+                long[right] += 1
+        return long
+
+    strong = {}
+    for i in range(len(pcs)):
+        sp = page_spans(i)
+        if len(sp) < 20:
+            continue
+        fl, fr = out.frame(i)
+        lo, hi = int(fl + 0.3 * (fr - fl)), int(fl + 0.7 * (fr - fl))
+        crossing = [0] * (hi - lo)
+        for s in sp:
+            for x in range(max(lo, int(s.ix0) + 1), min(hi, int(s.ix1))):
+                crossing[x - lo] += 1
+        runs = []   # stretches of x no text crosses but a title or two running across both columns
+        for x in range(lo, hi):
+            if crossing[x - lo] <= 3:
+                if runs and x == runs[-1][1] + 1:
+                    runs[-1][1] = x
+                else:
+                    runs.append([x, x])
+        # the leftmost with long lines on both sides: a gap further right lies inside the right
+        # column, between its labels ("Rule 3") and their text
+        for a, b in runs:
+            g = (a + b + 1) / 2
+            if b - a >= 2 and min(long_lines(sp, g, fl, fr)) >= 8 and not ruled(i, g):
+                ends = collections.Counter(round(max(s.ix1 for s in ln)) for (right, _), ln in lines(sp, g).items() if not right)
+                r1 = max(e for e, n in ends.items() if n >= ends.most_common(1)[0][1] / 2)   # justified lines end together
+                strong[i] = (r1, min(s.ix0 for s in sp if s.ix0 >= g), min(s.ix0 for s in sp if s.ix1 <= g))
+                break
+    # pages whose left columns end together (within 3pt) share one layout, so one Word section:
+    # its widest left column and the right column's earliest start
+    layout, group = {}, []
+    for i in sorted(strong, key=lambda i: strong[i][0]) + [None]:
+        if group and (i is None or strong[i][0] - strong[group[-1]][0] > 3):
+            r1 = max(strong[k][0] for k in group)
+            l2 = max(r1, min(strong[k][1] for k in group))
+            # the left column starts at its side labels ("Rule 7"), which may hang into the page margin:
+            # Word keeps a hanging label from going left of a column
+            l1 = _percentile([strong[k][2] for k in group], 0.5)
+            layout.update((k, (l1, r1, l2)) for k in group)
+            group = []
+        group.append(i)
+    cols = {i: (min(out.frame(i)[0], layout[i][0]),) + layout[i][1:] + (out.frame(i)[1],) for i in strong}
+
+    def fits(i, c):
+        g = (c[1] + c[2]) / 2
+        lines = {}
+        for s in page_spans(i):
+            lines.setdefault(round(s.y), set()).add(s.ix1 <= g or (s.ix0 < g and None))
+        cross = sum(1 for v in lines.values() if None in v)
+        return cross <= 3 and len(lines) >= max(5, 4 * cross) and not ruled(i, g)
+
+    for order in (range(len(pcs)), range(len(pcs) - 1, -1, -1)):   # spread to neighbours, both ways
+        for i in order:
+            near = cols.get(i - 1) or cols.get(i + 1)
+            if i not in cols and near and fits(i, near):
+                cols[i] = near
+    return dict(sorted(cols.items()))
+
+
+def _notes_top(out, pc, page):
+    """Top of the page's footnotes: their separator, a short rule from the left margin low on the
+    page (or a y below the page)."""
+    fl, H = out.frame(page)[0], out.sec(page).h
+    return min((y0 for x0, y0, x1, y1, _, _ in pc.rects
+                if y1 - y0 <= 1.5 and 60 <= x1 - x0 <= 200 and abs(x0 - fl) < 10 and y0 > H / 2), default=1e9)
+
+
 def _side_by_side(a, b):
     """Blocks on the same page that overlap vertically but not horizontally."""
     if a.x0 is None or b.x0 is None:
@@ -400,9 +517,52 @@ def _side_by_side(a, b):
     return b.top < a_bot - 2 and a.top < b_bot - 2 and (b.x0 >= a.x1 - 2 or b.x1 <= a.x0 + 2)
 
 
+def _column_margins(out):
+    """Side labels ("Rule 7") may hang into the PDF's margin, but Word keeps text inside a
+    column: a section with two-column pages gets its text area from their left edge."""
+    for si, sec in enumerate(out.sections):
+        lefts = [c[0] for i, c in out.columns.items() if out.page_section[i] == si]
+        if lefts:
+            x = min(lefts)
+            sec.margins = sec.margins[:3] + (x,)
+            out.columns.update((i, (x,) + c[1:]) for i, c in out.columns.items() if out.page_section[i] == si)
+
+
+def _column_order(bl, cols):
+    """A two-column page: left column down, then right column down, between the blocks that
+    run across both (a chapter title). Blocks inside a column get its frame and `cols`, so they
+    go into a two-column Word section; blank lines go with the block before them."""
+    g = (cols[1] + cols[2]) / 2
+    side, last = {}, 0
+    for b in bl:
+        if not _inked(b) or b.float or b.x0 is None or b.page1 != b.page0 and not isinstance(b, Table):
+            side[id(b)] = last
+        else:
+            side[id(b)] = last = 0 if b.x1 <= g + 2 else 1 if b.x0 >= g - 2 else None
+    tops = sorted(b.top for b in bl if side[id(b)] is None and _inked(b))
+    for b in bl:
+        s = side[id(b)]
+        if s is None:
+            continue
+        b.cols = cols
+        fl, fr = cols[2 * s], cols[2 * s + 1]
+        if isinstance(b, Table):
+            b.indent = max(0.0, b.indent + getattr(b, "page_left", fl) - fl)
+            b.page_left = fl
+        elif b.fl is not None and abs(b.fl - fl) > 1 and not b.vbox:   # re-base indents to the column
+            b.left = max(0.0, b.left + b.fl - fl)
+            b.tabs = [t + b.fl - fl for t in b.tabs if t + b.fl - fl > 0]
+            b.fl, b.fw = fl, fr - fl
+    bl = sorted(bl, key=lambda b: (bisect.bisect_right(tops, b.top), -1 if side[id(b)] is None else side[id(b)], b.top))
+    for a, b in zip(bl, bl[1:]):   # blank lines never switch between one and two columns
+        if not _inked(b):
+            b.cols = a.cols
+    return bl
+
+
 def _inked(b):
-    return not isinstance(b, Para) or b.float or b.group or b.rule or b.frames \
-        or any(r.kind in ("img", "group") for r in b.runs) \
+    return not isinstance(b, Para) or b.float or b.group or b.rule or b.frames or b.blank \
+        or any(r.kind in ("img", "group", "field") for r in b.runs) \
         or b.text().strip()
 
 
@@ -497,27 +657,35 @@ def _spacing(out):
                         fill_lines(c.blocks)
     fill_lines(out.blocks)
 
+    # a gap between blocks is kept up to an inch, as the text reflows around it; on a page of a few
+    # lines (a title page) the lines keep their places down the page
+    per_page = collections.Counter(b.page0 for b in out.blocks if _inked(b))
     prev = last_ink = None
-    for b in out.blocks:
+    for k, b in enumerate(out.blocks):
         if prev is not None:
             if b.page0 == prev.page1:
+                cap = 72.0 if per_page[b.page0] > 8 else 500.0
                 if isinstance(b, Para) and isinstance(prev, Para) and b.y_first is not None \
                         and prev.y_last is not None:
-                    b.before = max(0.0, min(b.y_first - prev.y_last - b.line, 72.0))
+                    b.before = max(0.0, min(b.y_first - prev.y_last - b.line, cap))
                 else:
-                    b.before = max(0.0, min(b.top - prev.bottom, 72.0))
+                    b.before = max(0.0, min(b.top - prev.bottom, cap))
             else:
                 b.before = 0.0
                 # the text flows on from one PDF page to the next, so a page Word fills differently
                 # never leaves a half-empty page behind. A new page starts only where a part starts
                 # afresh in the PDF: the page before ended with a quarter or more of it blank, or
-                # the page opens with a title though two more lines would have fitted above it.
+                # the page opens with a title though two more lines would have fitted above it, or the
+                # page goes from one column to two (or back).
                 # (Empty spacer lines at the page's end don't count as content.)
                 ref = last_ink if last_ink is not None and last_ink.page1 == prev.page1 else prev
                 ps = out.sec(ref.page1)
                 body = ps.h - ps.margins[0] - ps.margins[2]
                 room = ps.h - ps.margins[2] - ref.bottom
-                if room > 0.25 * body or (room >= 24 and _title(b, out.normal.size)):
+                # (an empty spacer line opening the page stands for the title after it)
+                head = next((x for x in out.blocks[k:k + 4] if _inked(x) and x.page0 == b.page0), b)
+                if room > 0.25 * body or (room >= 24 and _title(head, out.normal.size)) \
+                        or (b.page0 in out.columns) != (ref.page1 in out.columns):
                     b.page_break = True
                     b.before = max(0.0, min(b.top - out.sec(b.page0).margins[0], 72.0))
         prev = b
@@ -548,14 +716,18 @@ _CLAUSE = re.compile(r"\(?[0-9A-Za-z]{1,5}[.)]")   # "28.0", "5.4.", "F.", "(iv)
 
 def _title(b, body_size):
     """A short bold (or larger) line that is not a numbered clause: "ANNEXURE-III", "List of
-    Abbreviations", "PART-3" -- what a part opens with."""
+    Abbreviations", "PART-3" -- what a part opens with. In a larger font it may run longer
+    ("Annexure 22: Format for Extension of Delivery Period/ Performance Notice")."""
     if not isinstance(b, Para):
         return False
     text = b.text().strip()
     runs = [r for r in b.runs if r.kind == "t" and r.text.strip()]
-    if not runs or not text or len(text) > 50 or len(text.split()) > 6 or _CLAUSE.match(text):
+    if not runs or not text or _CLAUSE.match(text):
         return False
-    return all(r.fmt and (r.fmt.bold or (r.fmt.size or 0) > 1.15 * body_size) for r in runs)
+    big = all(r.fmt and (r.fmt.size or 0) > 1.15 * body_size for r in runs)
+    if len(text) > (120 if big else 50) or len(text.split()) > (16 if big else 6):
+        return False
+    return big or all(r.fmt and r.fmt.bold for r in runs)
 
 
 def _size(p):

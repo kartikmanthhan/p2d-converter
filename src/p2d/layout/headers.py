@@ -12,13 +12,16 @@ _PAGE_NO = re.compile(r"(?i)" + _PAGE_WORD + r"\s*(\d+)\s*(?:of|/|von|de|di)\s*(
 
 def fill_headers(conv, out, hf, npages, hf_blocks):
     info = out.hf_info
-    for sec, (dflt, first) in zip(out.sections, hf):
+    for sec, (dflt, first, *even) in zip(out.sections, hf):
         sec_len = sec.end - sec.start + 1
         sec.header = hf_blocks(conv, info[dflt], "h", dflt, npages, sec_len)
         sec.footer = hf_blocks(conv, info[dflt], "f", dflt, npages, sec_len)
         if first is not None:
             sec.first_header = hf_blocks(conv, info[first], "h", first, npages, sec_len)
             sec.first_footer = hf_blocks(conv, info[first], "f", first, npages, sec_len)
+        if even and even[0] is not None:   # Word's even-page header (Document.even_odd)
+            sec.even_header = hf_blocks(conv, info[even[0]], "h", even[0], npages, sec_len)
+            sec.even_footer = hf_blocks(conv, info[even[0]], "f", even[0], npages, sec_len)
     del out.hf_info
 
 
