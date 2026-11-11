@@ -897,7 +897,7 @@ def build_document(pdf, pcs, pages):
     # lines repeated on most of them become header and footer, and the pages are converted before
     # the tagged converter claims picture overlays on every page
     plain = sorted(i for i, pc in enumerate(pcs) if not _has_tags(pc) and _has_content(pc))
-    bands = dict(zip(plain, _repeated_hf([pcs[i] for i in plain], [pages[i] for i in plain]))) if plain else {}
+    bands = dict(zip(plain, _repeated_hf([pcs[i] for i in plain], [pages[i] for i in plain], written=False))) if plain else {}
     hf = _sections(out, pcs, pages)
     out.hf_bands = [bands.get(i, (0.0, pg.height)) for i, pg in enumerate(pages)]
     extra = UntaggedConverter(pdf, out, pcs).convert(only=set(plain)) if plain else []

@@ -75,10 +75,12 @@ says nothing about paragraphs or tables, so such files are read from the page la
 
 ### Text and formatting
 
-- Fonts, sizes, bold, italic, underline, colour, superscript and subscript
+- Fonts, sizes, bold, italic, underline, colour, superscript and subscript; a table border just
+  under a line of text is not taken for its underline
 - Alignment, indents, line spacing and spacing between paragraphs
 - Tab stops for columns of text and right-aligned items, dot leaders in tables of contents; the
-  stretched spaces of justified lines stay spaces
+  stretched spaces of justified lines stay spaces, and a gap printed as a row of separate spaces
+  (Microsoft Print to PDF) becomes a tab, so flush-right text stays flush right
 - Footnotes tagged inside their reference mark become their own paragraph, so the sentence around
   the mark stays whole
 - Bullet and numbered lists with their indents; in untagged PDFs `1.`, `2)`, `(3)`, `a.`, `(b)`,
@@ -109,7 +111,8 @@ says nothing about paragraphs or tables, so such files are read from the page la
 - Cell shading, including empty cells, and the blank space between paragraphs inside a cell
 - Wrapped cell text joined back into paragraphs
 - Tables that run over several pages stay one table: a row split by the page break is joined
-  again, and header rows repeated on each page become a repeating Word header row
+  again, and header rows repeated on each page become a repeating Word header row. In untagged
+  PDFs, where each page draws its own piece of the table, the pieces are joined the same way
 - Row labels ("i.", "ii." …) that the PDF files with the next column's list stay in their own column
 - Forms drawn with vertical lines only, whose rows are tagged as plain paragraphs, become tables
   with those lines as cell sides (sideways headings merged down the rows they cover)
@@ -127,16 +130,26 @@ says nothing about paragraphs or tables, so such files are read from the page la
 - Transparency (soft masks, stencil masks and colour-key masks), also on JPEG pictures
 - Black-and-white scans compressed as fax (CCITT Group 3 and Group 4) or JBIG2
 - Layered scans, where text, stamps and signatures sit on separate layers over a background, and
-  scans stored as a stack of strips, kept together as one picture
+  scans stored as a stack of strips, kept together as one picture; pictures printed one pixel row
+  at a time (Microsoft Print to PDF) are joined back into one picture
 - Cropping, positioning and mirroring as on the page; rotation at any angle, with a picture cut
   to its clip even where the clip runs across a turned picture diagonally
-- Shapes, callouts and text drawn over a picture, kept together with it
+- Shapes, callouts and text drawn over a picture, kept together with it (and not repeated as
+  boxes or rules in the text below it)
 - Stand-alone lines and rules, and borders drawn around a whole page
 - Engineering drawings (P&IDs, single-line diagrams, layouts and GA drawings: hundreds of symbols
   and slanted lines with scattered labels) are kept as one picture per sheet, exactly as drawn: an
   SVG, so it stays sharp at any zoom. Sheets larger than Word allows (A1, A0) are scaled down to
   Word's largest page (22 in) with the drawing filling it. Pages whose text is drawn as outlined
   letter shapes, which have no real text to rebuild, are kept the same way
+  - Line styles as CAD tools write them: dashed hidden and centre lines (SolidWorks, Inventor,
+    Creo, MicroStation), AutoCAD lineweights with round caps and joins, screened (transparent)
+    lines, and symbols with holes (even-odd fills)
+  - AutoCAD paper-space viewports keep their clip, so model space does not spill past the frame
+  - Reviewer markups (revision boxes, clouds, ink, highlighter, stamps from Acrobat, Bluebeam or
+    Preview) are drawn on the sheet; highlighter strokes sit under the linework as in the PDF
+  - Pattern-filled hatches are left out rather than painted as solid black
+  - The sheets display in Word for Mac as well as Word for Windows and LibreOffice
 
 ### Pages
 
@@ -154,7 +167,9 @@ says nothing about paragraphs or tables, so such files are read from the page la
   headers, with a new section per chapter; a logo repeated beside a title that changes from part to
   part ("INVITATION FOR BID", "SPECIAL CONDITIONS") makes a header per part; in a PDF merged from
   several documents, a header or footer repeated at the page edge on three pages in a row is
-  recognised even though each document repeats its own only on its own pages
+  recognised even though each document repeats its own only on its own pages; landscape pages
+  get their headers and footers the same way as portrait ones, and pages appended without any
+  (photos, datasheets) don't take on the previous part's header
 - A page drawn without any text (a cover whose title and emblem are shapes) becomes one figure
 - Blank pages (the back of a title page, a chapter ending on an odd page) stay blank pages
 - Watermarks (the same picture behind the text on every page) stay behind the text, in their place

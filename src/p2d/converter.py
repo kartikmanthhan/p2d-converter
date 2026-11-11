@@ -9,7 +9,7 @@ from typing import Callable, Optional, Union
 from .docx import DocxWriter
 from .layout import tagged, untagged
 from .model import Document
-from .model.drawing import is_drawing, page_svg
+from .model.drawing import is_drawing, page_svg, tile_bands
 from .page import Interpreter
 from .page.items import ImagePlacement, PageContent
 from .pdf import PDFDocument, PDFError
@@ -85,7 +85,9 @@ def build_document(data: bytes, progress: Optional[Progress] = None) -> Document
             p.rotate = (p.rotate + turn) % 360
             p.width, p.height = p.height, p.width
             pc = interp.run_page(p, i)
-        if is_drawing(pc):   # nothing to rebuild as text: the page stays as drawn
+        tile_bands(pdf, pc)
+        if is_drawing(pc):   # nothing to rebuild as text: the page stays as drawn, markups on top
+            interp.run_annots(p, pc)
             pc = _as_picture(pdf, pc, p, i)
         pcs.append(pc)
         if progress:

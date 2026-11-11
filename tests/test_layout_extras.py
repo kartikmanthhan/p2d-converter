@@ -438,7 +438,7 @@ def untagged_img():
             b" /BitsPerComponent 8 /Length %d >>\nstream\n" % len(img) + img + b"\nendstream")
 
 
-def n_pages(contents):
+def n_pages(contents, size=b"612 842"):
     """An untagged PDF with one page per content stream (Helvetica as /F1)."""
     n = len(contents)
     objs = {1: b"<< /Type /Catalog /Pages 2 0 R >>",
@@ -446,7 +446,7 @@ def n_pages(contents):
             3: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
             4: untagged_img()}
     for i, body in enumerate(contents):
-        objs[10 + 2 * i] = (b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] /Contents %d 0 R"
+        objs[10 + 2 * i] = (b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + size + b"] /Contents %d 0 R"
                             b" /Resources << /Font << /F1 3 0 R >> /XObject << /Im1 4 0 R >> >> >>" % (11 + 2 * i))
         objs[11 + 2 * i] = stream(body)
     return write_pdf(objs)
@@ -515,6 +515,38 @@ def test_engineering_drawing_becomes_one_svg_picture():
     z = zipfile.ZipFile(io.BytesIO(p2d.convert_bytes(untagged(body))))
     svg = next(z.read(n).decode() for n in z.namelist() if n.endswith(".svg"))
     assert "V-102" in svg and svg.count("<path") == 300
+
+
+def test_drawing_keeps_cad_line_styles_viewport_clip_and_markups():
+    # what CAD exporters write: dashed hidden lines, round caps (ExtGState), an even-odd symbol,
+    # model space clipped to a viewport, a pattern hatch, and a reviewer's markup box
+    body = b"".join(b"%d %d m %d %d l S\n" % (x, y, x + 12, y + 12) for x in range(40, 560, 26) for y in range(60, 800, 50))
+    body += b"q [6 3] 0 d /GS1 gs 50 30 m 500 30 l S Q\n"
+    body += b"30 30 m 40 30 l 40 40 l h b\n"   # AutoCAD closes, then close-fills: one Z, Word stops at "ZZ"
+    body += b"0 0 m 20 0 l 20 20 l h 5 5 m 15 5 l 15 15 l h f*\n"
+    body += b"q 0 0 200 200 re W n 100 100 m 400 100 l S Q\n"
+    body += b"q /Pattern cs /P1 scn 300 300 100 100 re f Q\n"
+    ap = b"/HL gs 0 0 1 RG 2 w 1 1 48 18 re S"
+    pdf = write_pdf({
+        1: b"<< /Type /Catalog /Pages 2 0 R >>",
+        2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        3: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] /Contents 4 0 R /Annots [6 0 R 8 0 R]"
+           b" /Resources << /ExtGState << /GS1 << /LC 1 /CA 0.5 >> >> >> >>",
+        4: stream(body),
+        6: b"<< /Type /Annot /Subtype /Square /Rect [300 400 400 440] /AP << /N 7 0 R >> >>",
+        7: stream(ap, b"/Type /XObject /Subtype /Form /BBox [0 0 50 20] /Resources << /ExtGState << /HL << /BM /Multiply >> >> >> "),
+        8: b"<< /Type /Annot /Subtype /Square /F 2 /Rect [0 0 50 20] /AP << /N 7 0 R >> >>",   # hidden
+    })
+    z = zipfile.ZipFile(io.BytesIO(p2d.convert_bytes(pdf)))
+    svg = next(z.read(n).decode() for n in z.namelist() if n.endswith(".svg"))
+    assert 'stroke-dasharray="6 3"' in svg and 'stroke-linecap="round"' in svg and 'stroke-opacity="0.5"' in svg
+    assert 'fill-rule="evenodd"' in svg
+    assert "ZZ" not in svg and re.search(r'd="M30 812L40 812L40 802Z"', svg)
+    assert re.search(r'<path d="M100 742L400 742"[^>]*clip-path="url\(#c\d+\)"', svg)
+    assert 'fill="#000000"' not in svg.split('fill-rule="evenodd"')[1]   # the hatch is not a black block
+    markup = re.findall(r'<path [^>]*stroke="#0000FF"[^>]*>', svg)
+    assert len(markup) == 1 and 'd="M302 440L398 440L398 404' in markup[0]   # BBox mapped onto Rect (scale 2), hidden one skipped
+    assert "#0000FF" in re.search(r"<path [^>]*>", svg).group()   # a Multiply (highlighter) markup sits under the linework
 
 
 def test_logo_beside_a_title_that_changes_per_part_is_header():
@@ -605,3 +637,41 @@ def test_header_repeated_only_within_one_merged_part_is_a_header():
     assert "STANDARD SPECIFICATION" not in body and "FORMAT NO" not in body
     heads = " ".join(text(v) for k, v in x.items() if "header" in k)
     assert "BALL VALVES" in heads and "ACTUATORS" in heads
+
+
+def test_picture_printed_row_by_row_is_one_picture_and_its_callout_no_box():
+    # Microsoft Print to PDF: a photo as 60 slivers 0.25pt tall, and a red circle drawn over a screenshot
+    body = line(72, 780, b"A screen shot in this regard is shown below.")
+    body += b"".join(b"q 300 0 0 0.25 100 %.2f cm /Im1 Do Q\n" % (600 + 0.25 * k) for k in range(60))
+    body += b"q 300 0 0 150 100 400 cm /Im1 Do Q\n"
+    body += b"1 0 0 RG 2 w 250 500 m 250 528 230 540 200 540 c 170 540 150 528 150 500 c 150 472 170 460 200 460 c S\n"
+    body += line(72, 360, b"Please do refer the vendor manual.")
+    doc = parts(n_pages([body]))["word/document.xml"]
+    assert "svgBlip" in doc   # the slivers: one picture
+    assert doc.count("<pic:pic") == 2 and "<w:tbl>" not in doc and doc.count('val="FF0000"') == 1
+
+
+def test_landscape_tender_table_header_footer_and_table_over_pages():
+    def grid(xs, ys):   # ruled table: 0.5pt rules
+        return b"".join(b"%d %.1f %d 0.5 re f\n" % (xs[0], y, xs[-1] - xs[0]) for y in ys) + \
+            b"".join(b"%d %.1f 0.5 %.1f re f\n" % (x, ys[-1], ys[0] - ys[-1]) for x in xs)
+    pages = []
+    for k in range(3):   # header 68pt from the top (11% of a landscape page), footer 75pt from the bottom
+        body = line(72, 527, b"TENDER NO.: SKI2045P27") + b"".join(line(280 + 34 * j, 527, b" ") for j in range(12))
+        body += line(700, 527, b"Annexure-D") + line(680, 75, b"Page %d of 3" % (k + 1))
+        body += grid([72, 300, 500, 770], [480, 460, 420, 380])
+        body += line(78, 466, b"Item") + line(306, 466, b"Bidder Response") + line(506, 466, b"Remarks")
+        item = (b"Nitrile gloves", b"Leather gloves", b"Cotton gloves")[k]
+        body += line(78, 440, item + b" first") + line(78, 383, b"CODE NO.")   # 0.23 x size above the rule: a border
+        body += line(78, 400, item + b" second")
+        pages.append(body)
+    # the rest of the tender: the table's 3 pages are not most pages, as in a real one
+    pages += [line(72, 500 - 20 * j, b"Clause %d of section %s reads differently." % (j, w))
+              for w in (b"two", b"three", b"four", b"five", b"six") for j in range(1)]
+    x = parts(n_pages(pages, b"842 595"))
+    doc = x["word/document.xml"]
+    heads = " ".join(v for k, v in x.items() if "header" in k)
+    assert "TENDER NO" not in text(doc) and "Page 1" not in text(doc)
+    assert "Annexure-D" in heads and "<w:tab/>" in heads   # flush right, not 12 spaces
+    assert doc.count("<w:tbl>") == 1 and "<w:tblHeader/>" in doc and text(doc).count("Bidder Response") == 1
+    assert "<w:u " not in doc   # the border under CODE NO. is no underline

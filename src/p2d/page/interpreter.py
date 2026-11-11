@@ -5,7 +5,7 @@ image placements and painted rectangles/lines, all in top-left-origin points.
 
 /Rotate is applied: coordinates are those of the page as displayed.
 
-ponytail: shading, patterns and clipping are not modelled -- only what's needed for DOCX output."""
+ponytail: shading and patterns are not modelled (a pattern fill is flagged), clipping is a bbox -- only what's needed for DOCX output."""
 import math
 
 from ..pdf import Lexer, Name, Op, Stream
@@ -42,8 +42,15 @@ def _drop_overprints(spans):
     return out
 
 
+def _dash(doc, arr, phase):
+    """(lengths, phase) of a dash pattern, None for a solid line."""
+    arr = [float(doc.resolve(v)) for v in arr] if isinstance(arr, list) else []
+    return (tuple(arr), float(phase or 0)) if arr and any(arr) else None
+
+
 class _GS:
-    __slots__ = ("ctm", "fill", "fill_n", "stroke", "stroke_n", "lw", "font", "size", "tc", "tw", "tz", "tl", "ts", "tr", "clip")
+    __slots__ = ("ctm", "fill", "fill_n", "stroke", "stroke_n", "lw", "font", "size", "tc", "tw", "tz", "tl", "ts", "tr", "clip",
+                 "dash", "cap", "join", "ca", "CA", "multiply", "pattern")
 
     def __init__(self):
         self.ctm = IDENT
@@ -53,6 +60,9 @@ class _GS:
         self.font, self.size = None, 0.0
         self.tc = self.tw = 0.0
         self.tz, self.tl, self.ts, self.tr = 1.0, 0.0, 0.0, 0
+        self.dash, self.cap, self.join, self.ca, self.CA = None, 0, 0, 1.0, 1.0
+        self.multiply = False
+        self.pattern = False   # fill colour space is a Pattern (hatch, gradient): its colour is not known
 
     def copy(self):
         g = _GS.__new__(_GS)
@@ -84,7 +94,7 @@ class Interpreter:
         base = {90: (0.0, -1.0, 1.0, 0.0, -y0, x1), 180: (-1.0, 0.0, 0.0, -1.0, x1, y1),
                 270: (0.0, 1.0, -1.0, 0.0, y1, -x0)}.get(page.rotate)
         self.box = (0.0, 0.0, page.width, page.height) if base else page.box
-        base = base or IDENT
+        base = self.base = base or IDENT
         self.marks = self._highlights(page, base)
         self._run(page.contents(), page.resources, base, out, [], depth=0)
         # text placed wholly off the page is invisible (some generators leave the previous page's
@@ -127,6 +137,10 @@ class Interpreter:
                 return 1
         return 0  # Separation / Pattern / Indexed: colour not tracked
 
+    def _is_pattern(self, res, name):
+        cs = name if name == "Pattern" else self.doc.r(self.doc.r(res, "ColorSpace", {}), name)
+        return cs == "Pattern" or (isinstance(cs, list) and bool(cs) and self.doc.resolve(cs[0]) == "Pattern")
+
     def _next(self):
         self.seq += 1
         return self.seq
@@ -158,10 +172,10 @@ class Interpreter:
     def _page_pt(self, x, y):
         return x - self.box[0], self.box[3] - y
 
-    def _run(self, data, res, base_ctm, out, mc_stack, depth, base_clip=None):
+    def _run(self, data, res, base_ctm, out, mc_stack, depth, base_clip=None, base_gs=None):
         doc = self.doc
         lx = Lexer(data)
-        gs = _GS()
+        gs = base_gs.copy() if base_gs else _GS()   # a form XObject inherits the caller's state (§8.10.1)
         gs.ctm = base_ctm
         gs.clip = base_clip
         gstack = []
@@ -290,7 +304,7 @@ class Interpreter:
                     gs.clip = box
             clip_pending = False
 
-        def paint(filled, stroked=False):
+        def paint(filled, stroked=False, evenodd=False):
             for sp in path:
                 if not sp:
                     continue
@@ -313,9 +327,12 @@ class Interpreter:
             if xs:
                 scale = abs(gs.ctm[0] * gs.ctm[3] - gs.ctm[1] * gs.ctm[2]) ** 0.5
                 _, art = self._cur_mc(mc_stack)
+                dash = (tuple(v * scale for v in gs.dash[0]), gs.dash[1] * scale) if gs.dash else None
                 out.paths.append(PathItem(segs=tsegs, x0=min(xs), y0=min(ys), x1=max(xs), y1=max(ys),
                                           fill=gs.fill if filled else None, stroke=gs.stroke if stroked else None,
-                                          lw=max(gs.lw * scale, 0.25), art=art, seq=self._next()))
+                                          lw=max(gs.lw * scale, 0.25), art=art, seq=self._next(), dash=dash,
+                                          cap=gs.cap, join=gs.join, evenodd=evenodd, alpha=(gs.ca, gs.CA), clip=gs.clip,
+                                          under=gs.multiply, pattern=filled and gs.pattern))
 
         while True:
             tok = lx.token()
@@ -380,14 +397,15 @@ class Interpreter:
                 elif op == "cm":
                     gs.ctm = mul(tuple(float(v) for v in ops[-6:]), gs.ctm)
                 elif op == "g":
-                    gs.fill, gs.fill_n = _color(ops[-1:]), 1
+                    gs.fill, gs.fill_n, gs.pattern = _color(ops[-1:]), 1, False
                 elif op == "rg":
-                    gs.fill, gs.fill_n = _color(ops[-3:]), 3
+                    gs.fill, gs.fill_n, gs.pattern = _color(ops[-3:]), 3, False
                 elif op == "k":
-                    gs.fill, gs.fill_n = _color(ops[-4:]), 4
+                    gs.fill, gs.fill_n, gs.pattern = _color(ops[-4:]), 4, False
                 elif op == "cs":
                     gs.fill_n = self._cs_ncomp(res, ops[-1])
                     gs.fill = "000000"
+                    gs.pattern = self._is_pattern(res, ops[-1])
                 elif op in ("sc", "scn"):
                     nums = [v for v in ops if isinstance(v, (int, float))]
                     if gs.fill_n and len(nums) >= gs.fill_n:
@@ -418,7 +436,7 @@ class Interpreter:
                 elif op in ("f", "F", "f*", "B", "B*", "b", "b*"):
                     if op[0] == "b":
                         segs.append(("h",))
-                    paint(True, op[0] in "Bb")
+                    paint(True, op[0] in "Bb", op.endswith("*"))
                     apply_clip()
                     path, segs = [], []
                 elif op in ("S", "s"):
@@ -432,6 +450,29 @@ class Interpreter:
                     path, segs = [], []
                 elif op == "w":
                     gs.lw = float(ops[-1])
+                elif op == "d":
+                    gs.dash = _dash(doc, ops[-2], ops[-1])
+                elif op == "J":
+                    gs.cap = int(ops[-1])
+                elif op == "j":
+                    gs.join = int(ops[-1])
+                elif op == "gs":
+                    ext = doc.r(doc.r(res, "ExtGState", {}), ops[-1], {})
+                    if isinstance(ext, dict):
+                        for k, v in ext.items():
+                            v = doc.resolve(v)
+                            if k == "LW":
+                                gs.lw = float(v)
+                            elif k == "LC":
+                                gs.cap = int(v)
+                            elif k == "LJ":
+                                gs.join = int(v)
+                            elif k == "D" and isinstance(v, list) and len(v) == 2:
+                                gs.dash = _dash(doc, doc.resolve(v[0]), doc.resolve(v[1]))
+                            elif k in ("ca", "CA"):
+                                setattr(gs, k, float(v))
+                            elif k == "BM":
+                                gs.multiply = (v[0] if isinstance(v, list) and v else v) in ("Multiply", "Darken")
                 elif op == "G":
                     gs.stroke, gs.stroke_n = _color(ops[-1:]), 1
                 elif op == "RG":
@@ -499,18 +540,53 @@ class Interpreter:
         st = xo.get("Subtype")
         if st == "Image":
             x0, y0, x1, y1 = self._place(gs)
-            if x1 - x0 < 2 or y1 - y0 < 2:
-                return
             mcid, art = self._cur_mc(mc_stack)
-            out.images.append(ImagePlacement(x0=x0, y0=y0, x1=x1, y1=y1, stream=xo, inline=False,
+            thin = x1 - x0 < 2 or y1 - y0 < 2   # a sliver: one row of a picture printed row by row
+            if thin and (x1 - x0 < 0.05 or y1 - y0 < 0.05 or self._orient(gs)[0]):
+                return
+            (out.tiles if thin else out.images).append(ImagePlacement(x0=x0, y0=y0, x1=x1, y1=y1, stream=xo, inline=False,
                                              mcid=mcid, art=art, page=self.page_index, clip=gs.clip,
                                              seq=self._next(), fill=gs.fill if xo.get("ImageMask") else None,
                                              orient=self._orient(gs)))
         elif st == "Form" and depth < 8:
-            m = self.doc.r(xo, "Matrix", list(IDENT)) or list(IDENT)
-            sub_res = self.doc.r(xo, "Resources") or res
-            self._run(self.doc.stream_data(xo), sub_res, mul(tuple(float(v) for v in m), gs.ctm),
-                      out, list(mc_stack), depth + 1, gs.clip)
+            self._form(xo, res, mul(self._matrix(xo), gs.ctm), out, mc_stack, depth, gs.clip, gs)
+
+    def _matrix(self, xo):
+        m = self.doc.r(xo, "Matrix", list(IDENT)) or list(IDENT)
+        return tuple(float(self.doc.resolve(v)) for v in m)
+
+    def _form(self, xo, res, ctm, out, mc_stack, depth, clip, gs=None):
+        sub_res = self.doc.r(xo, "Resources") or res
+        self._run(self.doc.stream_data(xo), sub_res, ctm, out, list(mc_stack), depth + 1, clip, gs)
+
+    def run_annots(self, page, out):
+        """Paint the visible annotation appearances (markups: clouds, boxes, ink, stamps, notes)
+        on top of the page just run into `out` (§12.5.5). Used for drawing sheets, whose
+        reviewer markups are part of what the sheet says."""
+        base, r = self.base, self.doc.r   # the page was just run: its display matrix
+        for a in r(page.dict, "Annots", []) or []:
+            a = self.doc.resolve(a)
+            if not isinstance(a, dict) or r(a, "Subtype") in ("Link", "Popup", "Widget") or int(r(a, "F", 0) or 0) & 34:
+                continue
+            ap = r(r(a, "AP", {}) or {}, "N")
+            if isinstance(ap, dict) and not isinstance(ap, Stream):
+                ap = r(ap, r(a, "AS"))
+            rect = [float(self.doc.resolve(v) or 0) for v in r(a, "Rect", []) or []]
+            bbox = [float(self.doc.resolve(v) or 0) for v in r(ap, "BBox", []) or []] if isinstance(ap, Stream) else []
+            if len(rect) != 4 or len(bbox) != 4:
+                continue
+            m = self._matrix(ap)
+            pts = [apply(m, x, y) for x, y in ((bbox[0], bbox[1]), (bbox[2], bbox[1]), (bbox[0], bbox[3]), (bbox[2], bbox[3]))]
+            bx0, by0 = min(p[0] for p in pts), min(p[1] for p in pts)
+            bw, bh = max(p[0] for p in pts) - bx0, max(p[1] for p in pts) - by0
+            if bw <= 0 or bh <= 0:
+                continue
+            sx, sy = (rect[2] - rect[0]) / bw, (rect[3] - rect[1]) / bh   # A: transformed BBox onto Rect
+            fit = (sx, 0.0, 0.0, sy, min(rect[0], rect[2]) - bx0 * sx, min(rect[1], rect[3]) - by0 * sy)
+            try:
+                self._form(ap, page.resources, mul(mul(m, fit), base), out, [], 0, None)
+            except Exception:   # a broken appearance must not lose the sheet
+                continue
 
     def _inline_image(self, lx, gs, out, mc_stack):
         items = []

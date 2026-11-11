@@ -27,6 +27,7 @@ from .common import (
     _tilted,
 )
 from .headers import _PAGE_NO, _split_numbers, fill_headers
+from .tagged_tables import _join_split_tables
 
 
 class UntaggedConverter(Builder):
@@ -50,9 +51,17 @@ class UntaggedConverter(Builder):
             claimed = self._claim_overlays(pc)
             items = [s for s in pc.spans if s.art is None and s.text and id(s) not in claimed]
             hb, ft = bands[pi] if bands else (0.0, pc.page.height)
-            bar_rects, bars = _glyph_rules(items, pc.rects)
+            # shapes drawn over a picture travel with it: their outlines are no borders, rules or grid
+            boxes = [self.regions[id(im)][0] for im in pc.images if id(im) in self.regions]
+            # blank lines a picture was laid over (Word floats it across empty paragraphs) are no spacing
+            pics = boxes + [(im.x0, im.y0, im.x1, im.y1) for im in pc.images if im.art is None]
+            items = [s for s in items if s.text.strip() or not any(
+                b[0] - 2 <= s.x0 <= b[2] and b[1] <= s.y - s.size * 0.3 <= b[3] for b in pics)]
+            page_rects = [r for r in pc.rects if not any(
+                b[0] - 2 <= r[0] and r[2] <= b[2] + 2 and b[1] - 2 <= r[1] and r[3] <= b[3] + 2 for b in boxes)]
+            bar_rects, bars = _glyph_rules(items, page_rects)
             items = [s for s in items if id(s) not in bars]
-            rects = _join_pieces(pc.rects + bar_rects)
+            rects = _join_pieces(page_rects + bar_rects)
             frames, rects = _page_frames(rects, items, pc)
             tables, used = _grid_tables(self, items, [r for r in rects if r[1] >= hb - 1 and r[3] <= ft + 1], pi)
             items = [s for s in items if id(s) not in used]
@@ -299,8 +308,26 @@ class UntaggedConverter(Builder):
         ink = s.ix1 - s.ix0
         # rules further down only count when they hug the text (not a table border)
         covered = sum(max(0.0, min(x1, s.ix1) - max(x0, s.ix0)) for y, x0, x1 in rules[lo:hi]
-                      if y <= s.y + 0.22 * s.size or x1 - x0 <= ink + 4 * s.size)
+                      if y <= s.y + 0.18 * s.size or x1 - x0 <= ink + 4 * s.size)   # underlines ~0.12, cell borders ~0.22
         return ink > 0 and covered >= 0.6 * ink
+
+
+def _drop_gaps_between_tables(blocks):
+    """Empty lines between a table's piece on one page and its next piece (a blank line under the
+    page header) would keep the pieces apart: they are dropped."""
+    empty = lambda b: isinstance(b, Para) and not _inked(b) and not (b.blank or b.frames or b.rule or b.group or b.spacer)
+    out, i = [], 0
+    while i < len(blocks):
+        j = i
+        while j < len(blocks) and empty(blocks[j]):
+            j += 1
+        a, b = (out[-1] if out else None), (blocks[j] if j < len(blocks) else None)
+        if j > i and isinstance(a, Table) and isinstance(b, Table) and b.page0 == a.page1 + 1:
+            i = j   # skip the gap
+            continue
+        out.extend(blocks[i:j + 1])
+        i = j + 1
+    return out
 
 
 def _reading_order(blocks):
@@ -359,7 +386,9 @@ def build_document(pdf, pcs, pages):
         out.columns.update((i, (l1, r1, l2, fr)) for i in pgs)
     _column_margins(out)
     fill_headers(conv, out, hf, len(pages), _hf_blocks)
-    out.blocks = conv.convert()
+    # a table printed over several pages is drawn again on each, its column heads repeated: one table
+    # again, the heads repeated by Word, the row the page break cut in two made whole
+    out.blocks = _join_split_tables(_drop_gaps_between_tables(conv.convert()))
     _spacing(out)
     out.tagged = False
     info = pdf.r(pdf.trailer, "Info", {}) or {}  # document information dictionary (§14.3.3)
@@ -374,12 +403,13 @@ def _vpos(y, height):
     return round(y / 3) if y < height / 2 else -round((height - y) / 3)
 
 
-def _repeated_hf(pcs, pages):
+def _repeated_hf(pcs, pages, written=True):
     """Untagged PDFs: text lines and pictures repeated at the same place on at least half
     the pages are header (above the page's own content) or footer (below it); at the page's
     top or bottom edge three pages are enough, as a PDF merged from several documents repeats
     each one's header only on its own pages. Marks them via .art and returns per page (header
-    bottom, footer top)."""
+    bottom, footer top). written: the lines found become the document's header and footer (an
+    untagged PDF); the untagged pages of a tagged one drop them, so only lines at the very edge count."""
     n = len(pcs)
     need = max(2, (n + 1) // 2)
     keyed, cnt, where = [], collections.Counter(), collections.defaultdict(set)
@@ -391,8 +421,9 @@ def _repeated_hf(pcs, pages):
             text = "#" if _roman(text.lower()) else re.sub(r"\d+", "#", text)
             items.append((("t", text, _vpos(ln[0].y, pg.height)), ln))
         for im in pc.images:
-            # a big picture repeats only as the same picture (a watermark), not as each page of a scan
-            same = hash(getattr(im.stream, "raw", None) or id(im)) if _watermark(im, pg.height) else None
+            # a picture repeats only as the same picture (a logo, a watermark), not as the strip at the
+            # same place on each page of a scan cut into strips
+            same = hash(getattr(im.stream, "raw", None) or id(im))
             items.append((("i", round(im.x0 / 3), _vpos(im.y0, pg.height), round((im.x1 - im.x0) / 3),
                            round((im.y1 - im.y0) / 3), same), [im]))
         keyed.append(items)
@@ -425,8 +456,10 @@ def _repeated_hf(pcs, pages):
         ah = max((s.bottom for s in marked if str(s.art) == "Header" and s.bottom < H / 2), default=0.0)
         af = min((s.top for s in marked if str(s.art) == "Footer" and s.top > H / 2), default=H)
         in_band = lambda objs: all(not (ah < (top(o) + bot(o)) / 2 < af) for o in objs)
-        rep = [(k, objs) for k, objs in items if is_rep(k, H) or in_band(objs)]
-        body = [o for k, objs in items if not (is_rep(k, H) or in_band(objs)) for o in objs]
+        # how near the edge a header sits is set in inches, whatever way the page is turned
+        L = max(pages[pi].width, H) if written else H
+        rep = [(k, objs) for k, objs in items if is_rep(k, L) or in_band(objs)]
+        body = [o for k, objs in items if not (is_rep(k, L) or in_band(objs)) for o in objs]
         btop = min((top(o) for o in body), default=H / 2)
         bbot = max((bot(o) for o in body), default=H / 2)
         hb, ft = 0.0, H
@@ -1404,6 +1437,9 @@ def _sections(out, pcs, pages, tagged):
             starts.add(i)
         elif sig[i] and i >= 2 and not sig[i - 1] and not sig[i - 2]:
             starts.add(i)   # headers begin after pages without any (a book's title pages, foreword)
+        elif (sig[i - 1] or info[i - 1].fsig) and i + 1 < n and not any(
+                sig[j] or info[j].fsig for j in (i, i + 1)):
+            starts.add(i)   # and stop: pages appended without them (photos, a datasheet) don't take them on
         if info[i].shown is not None:
             if last_num and info[i].shown != last_num[1] + (i - last_num[0]):
                 # numbering restarted; unnumbered pages just before belong to the new part

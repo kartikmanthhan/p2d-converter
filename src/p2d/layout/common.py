@@ -112,6 +112,7 @@ class Builder:
                 if prev and not prev[-1].isspace() and not prev.endswith(("-", "‐", "/")):
                     add(" ", runs[-1].fmt if runs[-1].kind == "t" else None)
             prev_s = None
+            ink_end, blanks, blank_chars = None, 0, 0
             for s in line:
                 vert = None
                 if s.size < base_size * 0.85:
@@ -125,6 +126,15 @@ class Builder:
                            if s.angle == 270 else _along_gap(prev_s, s))
                     if gap > 0.2 * s.size and not prev_s.text[-1:].isspace() and not s.text[:1].isspace():
                         add(" ", fmt)
+                elif prev_s is not None and blanks and ink_end is not None and s.text.strip() and s.ix0 - ink_end > max(
+                        4 * max(prev_s.space_w, 1.0), 12) + 1.5 * blank_chars * max(prev_s.space_w, 1.0):
+                    # a stretch far wider than its spaces (Word's Print to PDF writes a tab as spaces
+                    # placed one by one across it): a tab, as no run of spaces lines the text up in Word
+                    while runs and runs[-1].kind == "t" and not runs[-1].text.strip():
+                        runs.pop()
+                    if runs and runs[-1].kind == "t":
+                        runs[-1].text = runs[-1].text.rstrip()
+                    runs.append(Run(kind="tab", extra=s.ix0))
                 elif prev_s is not None:
                     gap = s.x0 - prev_s.x1
                     sw = max(prev_s.space_w, 1.0)
@@ -137,6 +147,10 @@ class Builder:
                         runs.append(Run(kind="tab", extra=s.ix0))
                 add(s.text, fmt)
                 prev_s = s
+                if s.text.strip():   # where the visible text ends, and the blank pieces after it
+                    ink_end, blanks, blank_chars = s.ix1, 0, len(s.text) - len(s.text.rstrip())
+                else:
+                    blanks, blank_chars = blanks + 1, blank_chars + len(s.text)
         return runs
 
     def para_from_spans(self, spans, style="Normal", frame=None, label=None):
@@ -190,7 +204,7 @@ class Builder:
         strip_of, prev = {}, None
         for im in sorted(pc.images, key=lambda i: i.seq):
             if (prev is not None and im.art is None and prev.art is None and im.x1 - im.x0 > 50
-                    and abs(im.x0 - prev.x0) < 1.5 and abs(im.x1 - prev.x1) < 1.5
+                    and min(im.x1, prev.x1) - max(im.x0, prev.x0) >= 0.9 * max(im.x1 - im.x0, prev.x1 - prev.x0)
                     and (abs(im.y0 - prev.y1) < 1.5 or abs(im.y1 - prev.y0) < 1.5)):
                 root = strip_of.get(id(prev), prev)
                 strip_of[id(im)] = root
@@ -215,6 +229,8 @@ class Builder:
                     root = base_of.get(id(b), b)
                     base_of[id(im)] = root
                     self.stacked.setdefault(id(root), []).append(im)
+                    # the strips it carries go along with it
+                    self.stacked[id(root)] += self.stacked.pop(id(im), [])
                     break
             else:
                 keep.append(im)
