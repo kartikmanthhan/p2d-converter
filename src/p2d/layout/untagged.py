@@ -29,6 +29,8 @@ from .common import (
 from .headers import _PAGE_NO, _split_numbers, fill_headers
 from .tagged_tables import _join_split_tables
 
+JUSTIFY_TOLERANCE = 0.25   # x font size: how far a justified line's ends may stray from the paragraph's edges
+
 
 class UntaggedConverter(Builder):
     """Untagged PDFs: lines/paragraphs/headings/bullets from geometry, tables from
@@ -293,6 +295,8 @@ class UntaggedConverter(Builder):
             p.align = "both"
         elif len(lines) == 2 and fr - rights[0] < 12 and rights[1] < rights[0] - 20:
             p.align = "both"
+        elif _justified(lefts_ink, rights, max(s.size for s in spans), fr - fl):
+            p.align = "both"
         if len(lines) > 1:
             ys = [ln[0].y for ln in lines if ln[0].page == lines[0][0].page]
             gaps = sorted(b - a for a, b in zip(ys, ys[1:]) if b > a)
@@ -310,6 +314,16 @@ class UntaggedConverter(Builder):
         covered = sum(max(0.0, min(x1, s.ix1) - max(x0, s.ix0)) for y, x0, x1 in rules[lo:hi]
                       if y <= s.y + 0.18 * s.size or x1 - x0 <= ink + 4 * s.size)   # underlines ~0.12, cell borders ~0.22
         return ink > 0 and covered >= 0.6 * ink
+
+
+def _justified(lefts, rights, size, width):
+    """Justified inside its own text box (indented from the frame): all lines but the last end at
+    one right edge and start at one left edge (the first may be indented), the last ends short."""
+    tol = JUSTIFY_TOLERANCE * size
+    if len(lefts) < 3 or max(rights[:-1]) - min(rights[:-1]) > tol or max(lefts[1:]) - min(lefts[1:]) > tol:
+        return False
+    edge = max(rights[:-1])
+    return lefts[0] > min(lefts[1:]) - tol and rights[-1] < edge - tol and edge - min(lefts) > width / 2
 
 
 def _drop_gaps_between_tables(blocks):
