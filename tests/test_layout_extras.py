@@ -675,3 +675,15 @@ def test_landscape_tender_table_header_footer_and_table_over_pages():
     assert "Annexure-D" in heads and "<w:tab/>" in heads   # flush right, not 12 spaces
     assert doc.count("<w:tbl>") == 1 and "<w:tblHeader/>" in doc and text(doc).count("Bidder Response") == 1
     assert "<w:u " not in doc   # the border under CODE NO. is no underline
+
+
+def test_framed_page_with_column_lines_is_a_table_but_a_plain_frame_is_not():
+    box = b"0.5 w 30 50 m 790 50 l S 30 540 m 790 540 l S 30 50 m 30 540 l S 790 50 m 790 540 l S\n"
+    columns = b"".join(b"%d 50 m %d 540 l S\n" % (x, x) for x in (93, 164, 546, 610, 674))
+    body = b"".join(line(170, y, b"Descriptions go on here") for y in (500, 480, 460))
+    framed = parts(untagged(box + columns + body, b"842 595"))["word/document.xml"]
+    plain = parts(untagged(box + body, b"842 595"))["word/document.xml"]
+    assert framed.count("<w:tbl>") == 1 and framed.count("<w:tc>") == 6 and framed.count("<w:gridCol ") == 6
+    cells = re.findall(r"<w:tc>.*?</w:tc>", framed, re.S)
+    assert [bool(text(c).strip()) for c in cells] == [False, False, True, False, False, False]
+    assert "<w:tbl>" not in plain and "Descriptions go on here" in text(plain)
