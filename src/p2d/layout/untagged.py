@@ -822,6 +822,8 @@ def _page_frames(rects, spans, pc):
             # lines across the inside (other than a double border's second line) make it a table
             if any(t[1] + 8 < r[1] < b[1] - 8 and r[2] - r[0] > 0.8 * (t[2] - t[0]) for r in hs):
                 continue
+            if sum(1 for v in vs if t[0] + 8 < v[0] < t[2] - 8 and v[1] <= t[1] + 3 and v[3] >= b[3] - 3) >= 2:
+                continue
             frames.append((t[0], t[1], t[2], b[3], t[4], 0.75))
             sides |= {id(t), id(b), id(left), id(right)}
     return frames, [r for r in rects if id(r) not in sides]
