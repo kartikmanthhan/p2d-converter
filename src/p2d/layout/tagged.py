@@ -17,6 +17,7 @@ from .common import (
     _columns,
     _inked,
     _lines,
+    _lone_line,
     _lstrip_runs,
     _merge_tabs,
     _pdf_text,
@@ -81,7 +82,7 @@ class TaggedConverter(TablesMixin, Builder):
         p.bottom = max(s.bottom for s in lines[-1])
         p.page0, p.page1 = spans[0].page, spans[-1].page
         p.y_first, p.y_last = max(s.y for s in lines[0]), max(s.y for s in lines[-1])
-        lefts_ink = [next((s.ix0 for s in ln if s.text.strip()), ln[0].x0) for ln in lines]
+        lefts_ink = [next((s.ix0 for s in ln if self._inked(s)), ln[0].x0) for ln in lines]
         firsts = lefts_ink
         rights = [max(s.ix1 for s in ln if s.text.strip()) if any(s.text.strip() for s in ln) else ln[-1].x1
                   for ln in lines]
@@ -102,7 +103,9 @@ class TaggedConverter(TablesMixin, Builder):
         width = fr - fl
         mids = [(a + b) / 2 for a, b in zip(lefts_ink, rights)]
         center = (fl + fr) / 2
-        if all(abs(m - center) < max(6, width * 0.02) for m in mids) and min(lefts_ink) - fl > 15:
+        tabbed = any(r.kind == "tab" and isinstance(r.extra, (int, float)) for r in p.runs)
+        if all(abs(m - center) < max(6, width * 0.02) for m in mids) and min(lefts_ink) - fl > 15 \
+                and not tabbed:
             p.align, p.left, p.first, p.tabs = "center", 0.0, 0.0, []
         elif len(lines) == 1 and abs(rights[0] - fr) < 12 and lefts_ink[0] - fl > width * 0.3:
             p.align, p.left, p.first = "right", 0.0, 0.0
@@ -113,12 +116,14 @@ class TaggedConverter(TablesMixin, Builder):
         if p.align == "both":   # justified: a wide gap inside a line is a stretched space, only the label's tab is real
             prev = None
             for r, nxt in zip(p.runs, p.runs[1:] + [None]):
-                if r.kind == "tab" and isinstance(r.extra, (int, float)) and abs(r.extra - fl - p.left) > 3:
+                if r.kind == "tab" and isinstance(r.extra, (int, float)) and abs(r.extra - fl - p.left) > 3 \
+                        and not (r.fmt and r.fmt.underline):   # an underlined tab is a form's blank to fill in
                     spaced = (prev and prev.text[-1:].isspace()) or (nxt and nxt.kind == "t" and nxt.text[:1].isspace())
                     r.kind, r.text, r.fmt, r.extra = "t", "" if spaced else " ", prev.fmt if prev else None, None
                 if r.kind == "t":
                     prev = r
-            p.tabs = [t for t in p.tabs if abs(t - p.left) <= 3]
+            blanks = [r.extra - fl for r in p.runs if r.kind == "tab" and r.fmt and r.fmt.underline]
+            p.tabs = [t for t in p.tabs if abs(t - p.left) <= 3 or any(abs(t - b) <= 1 for b in blanks)]
         if len(lines) > 1:
             ys = [ln[0].y for ln in lines if ln[0].page == lines[0][0].page]
             gaps = sorted(b - a for a, b in zip(ys, ys[1:]) if b > a)
@@ -431,9 +436,11 @@ class TaggedConverter(TablesMixin, Builder):
                 continue
             fl, fr = self.out.frame(pi)
             seen = []
+            pieces = [((q.y0 + q.y1) / 2, q.x0, q.x1) for q in pc.paths if q.y1 - q.y0 <= 3]
             for p in pc.paths:
                 w, h = p.x1 - p.x0, p.y1 - p.y0
-                if h > 3 or w < 0.35 * (fr - fl) or id(p) in claimed or str(p.art) in ("Header", "Footer"):
+                if h > 3 or id(p) in claimed or str(p.art) in ("Header", "Footer") \
+                        or not _lone_line(pc.spans, pieces, ((p.y0 + p.y1) / 2, p.x0, p.x1), fr - fl):
                     continue
                 y = (p.y0 + p.y1) / 2
                 if any(t.page0 <= pi <= t.page1 and (t.page0 < pi or t.top - 14 <= y)
