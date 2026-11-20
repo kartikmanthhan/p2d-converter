@@ -7,7 +7,7 @@ name = "p2d-converter"
 dynamic = ["version"]
 description = "Convert PDF files to editable Word documents (.docx). No dependencies; optional compiled speedups."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = []
@@ -48,7 +48,7 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 160
-target-version = "py39"
+target-version = "py312"
 src = ["src"]
 extend-exclude = ["old"]
 

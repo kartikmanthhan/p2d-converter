@@ -14,7 +14,7 @@
  *   cmyk_to_rgb   p2d/model/images.py _py_cmyk_to_rgb
  *
  * All reads are bounds-checked against the input; bad input raises ValueError. Only the stable
- * ABI (Python 3.9 limited API) is used, so one build serves every later Python version.
+ * ABI (Python 3.12 limited API) is used, so one build serves every later Python version.
  */
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>

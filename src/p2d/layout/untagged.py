@@ -17,6 +17,7 @@ from .common import (
     _columns,
     _inked,
     _lines,
+    _lone_line,
     _merge_tabs,
     _notes_top,
     _pdf_text,
@@ -254,7 +255,7 @@ class UntaggedConverter(Builder):
         p.bottom = max(s.bottom for s in lines[-1])
         p.page0, p.page1 = spans[0].page, spans[-1].page
         p.y_first, p.y_last = max(s.y for s in lines[0]), max(s.y for s in lines[-1])
-        lefts_ink = [next((s.ix0 for s in ln if s.text.strip()), ln[0].x0) for ln in lines]
+        lefts_ink = [next((s.ix0 for s in ln if self._inked(s)), ln[0].x0) for ln in lines]
         firsts = lefts_ink
         rights = [max(s.ix1 for s in ln if s.text.strip()) if any(s.text.strip() for s in ln) else ln[-1].x1
                   for ln in lines]
@@ -837,10 +838,11 @@ def _drawn_rules(conv, pc, page, tables, spans, hb, ft, page_rules=(), rects=Non
     rects = pc.rects if rects is None else rects
     verts = [r for r in rects if r[2] - r[0] <= 2.5 and r[3] - r[1] > 2]
     out, seen = [], []
+    pieces = [((y0 + y1) / 2, x0, x1) for x0, y0, x1, y1, _, _ in rects if y1 - y0 <= 3]
     for x0, y0, x1, y1, color, filled in rects:
-        if y1 - y0 > 3 or x1 - x0 < 0.35 * (fr - fl):
-            continue
         y = (y0 + y1) / 2
+        if y1 - y0 > 3 or not _lone_line(spans, pieces, (y, x0, x1), fr - fl):
+            continue
         # lines hugging the header or footer band (the line above a page footer) belong to it
         if not hb + 12 <= y <= ft - 20 or _vpos(y, pc.page.height) in page_rules:
             continue

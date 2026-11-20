@@ -2,7 +2,7 @@
 # configure it once at https://pypi.org/manage/account/publishing/ (workflow: release.yml, environment: pypi).
 #
 # The source package plus one wheel per platform with the compiled image codecs. The wheels use the
-# stable ABI (cp39-abi3), so each one serves Python 3.9 and every later version.
+# stable ABI (cp312-abi3), so each one serves Python 3.12 and every later version.
 name: Release
 
 on:
@@ -41,7 +41,7 @@ jobs:
           platforms: arm64
       - uses: pypa/cibuildwheel@v2.23.3
         env:
-          CIBW_BUILD: "cp39-*"
+          CIBW_BUILD: "cp312-*"
           CIBW_ARCHS_LINUX: "x86_64 aarch64"
           CIBW_ARCHS_MACOS: "x86_64 arm64"
           CIBW_ARCHS_WINDOWS: "AMD64"
