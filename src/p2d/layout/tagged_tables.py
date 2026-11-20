@@ -521,7 +521,9 @@ class TablesMixin:
                     above = out_rows[r - 1][c]
                     if isinstance(above, Cell) and above.borders is not None:
                         cell.borders = {"left": above.borders.get("left"), "right": above.borders.get("right")}
-                        if r == nrows - 1:
+                        if row_h and row_h[r] and not any(k in band for k in range(r, nrows)):
+                            cell.borders["bottom"] = above.borders.get("bottom") or above.borders.get("left")
+                        elif r == nrows - 1:
                             if above.borders.get("bottom"):
                                 cell.borders["bottom"] = above.borders.pop("bottom")
                             else:
@@ -571,7 +573,13 @@ class TablesMixin:
         for r in range(nrows):
             cur, prev, nxt = row_band(r), row_band(r - 1) if r else None, row_band(r + 1) if r + 1 < nrows else None
             h = 0.0
-            if cur is not None:
+            last_text = max((k for k in band if k < r), default=None)
+            if cur is None and last_text is not None and not any(k in band for k in range(r, nrows)):
+                pg, end = band[last_text][0], band[last_text][2]
+                ys = sorted({round(y, 1) for y in rule_ys(pg, end, end + 50 * (r - last_text))})
+                j = r - last_text - 1
+                h = ys[j + 1] - ys[j] if len(ys) > j + 1 else 0.0
+            elif cur is not None:
                 pg = cur[0]
                 if r not in band:   # an empty row: the first and last rule of its gap
                     ys = rule_ys(pg, cur[1], cur[2])

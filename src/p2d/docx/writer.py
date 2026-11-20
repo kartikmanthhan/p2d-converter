@@ -104,7 +104,7 @@ class _Part:
 
     def run(self, r, last_fmt):
         if r.kind == "tab":
-            return "<w:r>%s<w:tab/></w:r>" % self.rpr(last_fmt)
+            return "<w:r>%s<w:tab/></w:r>" % self.rpr(r.fmt or last_fmt)
         if r.kind == "field":
             return ('<w:fldSimple w:instr=" %s "><w:r>%s<w:t>%s</w:t></w:r></w:fldSimple>'
                     % (r.extra, self.rpr(r.fmt), _t(r.text.strip() or "1")))
@@ -314,11 +314,16 @@ class _Part:
             ppr.append("<w:pageBreakBefore/>")
         if p.num:
             ppr.append('<w:numPr><w:ilvl w:val="%d"/><w:numId w:val="%d"/></w:numPr>' % (p.num[1], p.num[0]))
+        # a form's underlined blank runs to where its line ends in the PDF (within the cell or column)
+        blanks = [r.extra - p.fl for r in p.runs if p.fl is not None and r.kind == "tab" and r.fmt
+                  and r.fmt.underline and isinstance(r.extra, (int, float))]
         if p.fw:  # never indent past the paragraph's own column/page width
             room = max(p.fw - 18, 0.0)
             p.left = min(max(p.left, 0.0), room * 0.7)
             p.first = min(max(p.first, -p.left), room - p.left)
             p.tabs = [t for t in p.tabs if 0 < t < room]
+            blanks = [min(b, p.fw - 2) for b in blanks]
+        p.tabs = sorted(p.tabs + [b for b in blanks if b > 0 and not any(abs(b - t) <= 1 for t in p.tabs)])
         if p.tabs or p.rtab:
             ppr.append("<w:tabs>%s%s</w:tabs>" % (
                 "".join('<w:tab w:val="left" w:pos="%d"/>' % tw(t) for t in p.tabs if not p.rtab or t < p.rtab - 6),

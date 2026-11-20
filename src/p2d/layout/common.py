@@ -128,30 +128,71 @@ class Builder:
                         add(" ", fmt)
                 elif prev_s is not None and blanks and ink_end is not None and s.text.strip() and s.ix0 - ink_end > max(
                         4 * max(prev_s.space_w, 1.0), 12) + 1.5 * blank_chars * max(prev_s.space_w, 1.0):
-                    # a stretch far wider than its spaces (Word's Print to PDF writes a tab as spaces
-                    # placed one by one across it): a tab, as no run of spaces lines the text up in Word
                     while runs and runs[-1].kind == "t" and not runs[-1].text.strip():
                         runs.pop()
                     if runs and runs[-1].kind == "t":
                         runs[-1].text = runs[-1].text.rstrip()
-                    runs.append(Run(kind="tab", extra=s.ix0))
+                    runs.append(self._tab(s, ink_end, base_y, fmt))
                 elif prev_s is not None:
                     gap = s.x0 - prev_s.x1
                     sw = max(prev_s.space_w, 1.0)
                     if not prev_s.text[-1:].isspace() and not s.text[:1].isspace():
                         if gap > max(4 * sw, 12) or self._line_between(prev_s, s):
-                            runs.append(Run(kind="tab", extra=s.ix0))
+                            runs.append(self._tab(s, prev_s.ix1, base_y, fmt))
                         elif gap > max(0.3 * sw, 0.8):
                             add(" ", fmt)
-                    elif (gap > max(3 * sw, 10) or self._line_between(prev_s, s)) and s.text.strip():
-                        runs.append(Run(kind="tab", extra=s.ix0))
+                    elif (gap > max(3 * sw, 10) or self._line_between(prev_s, s)) and (
+                            s.text.strip() or self._ruled(s.page, prev_s.x1, s.x0, base_y, s.size)):
+                        runs.append(self._tab(s, prev_s.ix1 if prev_s.text.strip() else prev_s.x0, base_y, fmt))
                 add(s.text, fmt)
                 prev_s = s
                 if s.text.strip():   # where the visible text ends, and the blank pieces after it
                     ink_end, blanks, blank_chars = s.ix1, 0, len(s.text) - len(s.text.rstrip())
                 else:
                     blanks, blank_chars = blanks + 1, blank_chars + len(s.text)
+            end = self._trailing_rule(prev_s, ink_end, base_y) if prev_s is not None and not prev_s.angle else None
+            reached = end is not None and any(
+                r.kind == "tab" and isinstance(r.extra, (int, float)) and r.extra >= end - 2 for r in runs[-3:])
+            if end and not reached and runs and runs[-1].kind == "t":
+                # 'Place: ______' -- a fill-in line drawn after the line's last words
+                fmt = runs[-1].fmt
+                runs[-1].text = runs[-1].text.rstrip()
+                runs.append(Run(kind="tab", extra=end, fmt=fmt._replace(underline=True, link=None, vert=None)))
         return runs
+
+    def _trailing_rule(self, s, ink_end, base_y):
+        """Right end of a thin rule drawn from just after the line's last text, or None."""
+        if ink_end is None:
+            return None
+        rules, ys = self._underlines(s.page)
+        lo = bisect.bisect_left(ys, base_y - 0.1 * s.size)
+        hi = bisect.bisect_right(ys, base_y + 0.36 * s.size)
+        ends = [x1 for y, x0, x1 in rules[lo:hi]
+                if ink_end - 2 <= x0 <= ink_end + 2 * s.size and x1 - x0 >= 3 * s.size
+                and y <= base_y + 0.18 * s.size]
+        return max(ends) if ends else None
+
+    def _tab(self, s, gap_start, base_y, fmt):
+        """A tab up to span s; underlined when a thin rule is drawn under the gap it spans, as
+        Word prints an underlined tab or run of spaces (the blanks of a form to fill in)."""
+        underlined = self._ruled(s.page, gap_start, s.ix0, base_y, s.size)
+        return Run(kind="tab", extra=s.ix0,
+                   fmt=fmt._replace(underline=True, link=None, vert=None) if underlined else None)
+
+    def _ruled(self, page, x0, x1, base_y, size):
+        """A thin rule is drawn under most of x0..x1 just below the baseline (rules further down
+        only count when they hug the gap, not a table border under the row)."""
+        rules, ys = self._underlines(page)
+        lo = bisect.bisect_left(ys, base_y - 0.1 * size)
+        hi = bisect.bisect_right(ys, base_y + 0.36 * size)
+        width = x1 - x0
+        covered = sum(max(0.0, min(rx1, x1) - max(rx0, x0)) for y, rx0, rx1 in rules[lo:hi]
+                      if y <= base_y + 0.18 * size or rx1 - rx0 <= width + 4 * size)
+        return width > 0 and covered >= 0.6 * width
+
+    def _inked(self, s):
+        """Visible text, or a blank drawn underlined (the start of a form's fill-in line)."""
+        return bool(s.text.strip()) or self._ruled(s.page, s.x0, s.x1, s.y, s.size)
 
     def para_from_spans(self, spans, style="Normal", frame=None, label=None):
         """label: (label_spans) for list items -- prepended as literal text + tab."""
@@ -598,7 +639,8 @@ def _dot_leader(runs):
 
 
 def _lstrip_runs(runs):
-    while runs and (runs[0].kind == "tab" or runs[0].kind == "t" and not runs[0].text.strip()):
+    while runs and (runs[0].kind == "tab" and not (runs[0].fmt and runs[0].fmt.underline)
+                    or runs[0].kind == "t" and not runs[0].text.strip()):
         runs.pop(0)
     if runs and runs[0].kind == "t":
         runs[0].text = runs[0].text.lstrip()

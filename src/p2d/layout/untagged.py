@@ -254,7 +254,7 @@ class UntaggedConverter(Builder):
         p.bottom = max(s.bottom for s in lines[-1])
         p.page0, p.page1 = spans[0].page, spans[-1].page
         p.y_first, p.y_last = max(s.y for s in lines[0]), max(s.y for s in lines[-1])
-        lefts_ink = [next((s.ix0 for s in ln if s.text.strip()), ln[0].x0) for ln in lines]
+        lefts_ink = [next((s.ix0 for s in ln if self._inked(s)), ln[0].x0) for ln in lines]
         firsts = lefts_ink
         rights = [max(s.ix1 for s in ln if s.text.strip()) if any(s.text.strip() for s in ln) else ln[-1].x1
                   for ln in lines]
