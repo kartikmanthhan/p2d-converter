@@ -113,6 +113,7 @@ class Builder:
                     add(" ", runs[-1].fmt if runs[-1].kind == "t" else None)
             prev_s = None
             ink_end, blanks, blank_chars = None, 0, 0
+            line_start = len(runs)
             for s in line:
                 vert = None
                 if s.size < base_size * 0.85:
@@ -132,7 +133,8 @@ class Builder:
                         runs.pop()
                     if runs and runs[-1].kind == "t":
                         runs[-1].text = runs[-1].text.rstrip()
-                    runs.append(self._tab(s, ink_end, base_y, fmt))
+                    tab_ends = [r.extra for r in runs[line_start:] if r.kind == "tab" and isinstance(r.extra, (int, float))]
+                    runs.append(self._tab(s, max([ink_end] + tab_ends), base_y, fmt))
                 elif prev_s is not None:
                     gap = s.x0 - prev_s.x1
                     sw = max(prev_s.space_w, 1.0)
@@ -152,7 +154,7 @@ class Builder:
                     blanks, blank_chars = blanks + 1, blank_chars + len(s.text)
             end = self._trailing_rule(prev_s, ink_end, base_y) if prev_s is not None and not prev_s.angle else None
             reached = end is not None and any(
-                r.kind == "tab" and isinstance(r.extra, (int, float)) and r.extra >= end - 2 for r in runs[-3:])
+                r.kind == "tab" and isinstance(r.extra, (int, float)) and r.extra >= end - 2 for r in runs[line_start:])
             if end and not reached and runs and runs[-1].kind == "t":
                 # 'Place: ______' -- a fill-in line drawn after the line's last words
                 fmt = runs[-1].fmt
@@ -599,6 +601,17 @@ def _column_order(bl, cols):
         if not _inked(b):
             b.cols = a.cols
     return bl
+
+
+def _lone_line(spans, pieces, line, frame_width):
+    """A horizontal line (y, x0, x1) to keep on its own: wide, or a signature or fill-in line long
+    enough to write on, drawn on a row with no text and not joined to other pieces (a border)."""
+    y, x0, x1 = line
+    if x1 - x0 >= 0.35 * frame_width:
+        return True
+    return x1 - x0 >= 36 and not any(
+        s.text.strip() and s.y - s.size <= y <= s.y + 0.6 * s.size for s in spans) and not any(
+        abs(py - y) < 1.5 and (abs(px1 - x0) < 2 or abs(px0 - x1) < 2) for py, px0, px1 in pieces)
 
 
 def _inked(b):

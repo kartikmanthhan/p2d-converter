@@ -17,6 +17,7 @@ from .common import (
     _columns,
     _inked,
     _lines,
+    _lone_line,
     _lstrip_runs,
     _merge_tabs,
     _pdf_text,
@@ -435,9 +436,11 @@ class TaggedConverter(TablesMixin, Builder):
                 continue
             fl, fr = self.out.frame(pi)
             seen = []
+            pieces = [((q.y0 + q.y1) / 2, q.x0, q.x1) for q in pc.paths if q.y1 - q.y0 <= 3]
             for p in pc.paths:
                 w, h = p.x1 - p.x0, p.y1 - p.y0
-                if h > 3 or w < 0.35 * (fr - fl) or id(p) in claimed or str(p.art) in ("Header", "Footer"):
+                if h > 3 or id(p) in claimed or str(p.art) in ("Header", "Footer") \
+                        or not _lone_line(pc.spans, pieces, ((p.y0 + p.y1) / 2, p.x0, p.x1), fr - fl):
                     continue
                 y = (p.y0 + p.y1) / 2
                 if any(t.page0 <= pi <= t.page1 and (t.page0 < pi or t.top - 14 <= y)
