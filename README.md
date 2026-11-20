@@ -9,7 +9,7 @@ the Word file itself, so no other packages or external programs are needed.
 
 ## Installation
 
-Requires Python 3.9 or newer, on Windows, macOS or Linux.
+Requires Python 3.12 or newer, on Windows, macOS or Linux.
 
 ```bash
 pip install p2d-converter
