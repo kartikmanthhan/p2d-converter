@@ -6,6 +6,7 @@ import collections
 import itertools
 import re
 import unicodedata
+import warnings
 
 from ..model import Cell, Document, Fmt, Para, Run, Section, Table, image_data
 from ..pdf import Ref
@@ -350,7 +351,14 @@ class TaggedConverter(TablesMixin, Builder):
 
     # -- block-level walk
     def block(self, el, out, page, frame, depth):
-        self._block(el, out, page, frame, depth)
+        size = len(out)
+        try:
+            self._block(el, out, page, frame, depth)
+        except (IndexError, KeyError) as error:  # a malformed element must not fail the whole PDF
+            warnings.warn("p2d: element %r not converted as structure (%r); keeping its text" % (self.role(el), error))
+            del out[size:]
+            self.hoisted = []
+            self._flatten(el, out, self.pg(el, page), frame, depth)
         while self.notes:
             note, pg = self.notes.pop(0)
             self._block(note, out, pg, frame, depth)
@@ -375,13 +383,16 @@ class TaggedConverter(TablesMixin, Builder):
             # stray inline content at block level -> its own paragraph
             self.paragraph(el, out, page, frame, "Normal")
         else:  # grouping element: Document, Sect, Div, Part, Art, TOC, BlockQuote, ...
-            for k in self.kids(el):
-                kr = self.pdf.resolve(k)
-                if isinstance(kr, dict) and "S" in kr:
-                    self.block(kr, out, page, frame, depth)
-                elif isinstance(kr, (int, dict)):
-                    items = self.content({"K": [k], "Pg": el.get("Pg")}, page)
-                    self.emit_items(items, out, frame, "Normal")
+            self._flatten(el, out, page, frame, depth)
+
+    def _flatten(self, el, out, page, frame, depth):
+        for k in self.kids(el):
+            kr = self.pdf.resolve(k)
+            if isinstance(kr, dict) and "S" in kr:
+                self.block(kr, out, page, frame, depth)
+            elif isinstance(kr, (int, dict)):
+                items = self.content({"K": [k], "Pg": el.get("Pg")}, page)
+                self.emit_items(items, out, frame, "Normal")
 
     def paragraph(self, el, out, page, frame, style):
         """Paragraph element; nested block elements (tables, lists, figures) split it."""
