@@ -209,6 +209,9 @@ class TablesMixin:
         # cell padding actually used by this table (text inset from the column edge)
         insets = [col_x0[i] - bounds[i] for i in range(ncols) if col_x0[i] is not None]
         pad = min(max(min(insets), 0.0), 5.4) if insets else 5.4
+        placed = [p for p in placed if p[0] < nrows and p[1] < ncols]
+        for p in placed:  # a span running past the grid would index outside out_rows
+            p[2], p[3] = min(p[2], ncols - p[1]), min(p[3], nrows - p[0])
         out_rows = [[None] * ncols for _ in range(nrows)]
         built = {}
         for p in placed:
