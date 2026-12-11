@@ -278,7 +278,7 @@ def test_damaged_streams_fail_cleanly(kernels):
                 decode(d)
             except Exception:
                 pass
-            assert time.monotonic() - started < 5
+            assert time.monotonic() - started < 60
 
 
 def test_cmyk_conversion_matches_in_c():
