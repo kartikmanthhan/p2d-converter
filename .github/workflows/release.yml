@@ -1,5 +1,5 @@
-# Publishes to PyPI when a version tag (v0.1.0, ...) is pushed. Uses PyPI trusted publishing:
-# configure it once at https://pypi.org/manage/account/publishing/ (workflow: release.yml, environment: pypi).
+# Publishes to PyPI when a version tag (v1.0.0, ...) is pushed. Uses the PYPI_API_TOKEN repo secret
+# (Settings > Secrets and variables > Actions) and the "pypi" environment.
 #
 # The source package plus one wheel per platform with the compiled image codecs. The wheels use the
 # stable ABI (cp312-abi3), so each one serves Python 3.12 and every later version.
@@ -56,8 +56,6 @@ jobs:
     needs: [sdist, wheels]
     runs-on: ubuntu-latest
     environment: pypi
-    permissions:
-      id-token: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -65,3 +63,5 @@ jobs:
           merge-multiple: true
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}

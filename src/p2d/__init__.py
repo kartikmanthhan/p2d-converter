@@ -10,7 +10,7 @@ image codecs have optional compiled speedups (p2d._speedups).
 from .converter import convert, convert_bytes
 from .pdf import PDFError
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 __all__ = ["PDFError", "Template", "__version__", "convert", "convert_bytes"]
 
 
